@@ -16,7 +16,7 @@
 
 package com.google.adk.tools.mcp;
 
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.JsonBaseModel;
@@ -26,9 +26,8 @@ import io.modelcontextprotocol.spec.McpSchema.CallToolRequest;
 import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
 import io.modelcontextprotocol.spec.McpSchema.Tool;
 import io.reactivex.rxjava3.core.Single;
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -83,28 +82,40 @@ public final class McpTool extends AbstractMcpTool<McpSyncClient> {
     super(mcpTool, mcpSession, mcpSessionManager, objectMapper, callToolResultMapper);
   }
 
-  private void reinitializeSession() {
-    this.mcpSession = this.mcpSessionManager.createSession();
-  }
-
   @Override
   public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
-    return Single.<Optional<CallToolResult>>fromCallable(() ->
-            Optional.ofNullable(
-                mcpSession.callTool(
-                    new CallToolRequest(
-                        this.name(),
-                        Collections.unmodifiableMap(new LinkedHashMap<>(args)),
-                        /* meta= */ null))))
-        .retryWhen(errors ->
-            errors
-                .delay(100, MILLISECONDS)
-                .take(3)
-                .doOnNext(error -> {
-                  logger.error("Retrying callTool due to: {}", error.getMessage(), error);
-                  reinitializeSession();
-                }))
-        // Mapped after the retry, so a failing mapper does not call the tool again.
-        .map(callResult -> mapCallResult(callResult.orElse(null)));
+    return runWithSessionRetry(
+        args,
+        McpTool::callToolOnSession,
+        failedSession -> Single.fromCallable(() -> reinitializeSession(failedSession)));
+  }
+
+  private McpSyncClient reinitializeSession(McpSyncClient failedSession) {
+    McpSyncClient current = this.mcpSession;
+    if (!Objects.equals(current, failedSession)) {
+      return current;
+    }
+    McpSyncClient replacement =
+        checkNotNull(
+            this.mcpSessionManager.createSession(), "McpSessionManager returned a null session");
+    McpSyncClient active = replaceSessionIfUnchanged(failedSession, replacement);
+    if (!Objects.equals(active, replacement) && !Objects.equals(replacement, failedSession)) {
+      closeQuietly(replacement);
+    }
+    return active;
+  }
+
+  private static Single<Optional<CallToolResult>> callToolOnSession(
+      McpSyncClient session, CallToolRequest request) {
+    return Single.fromCallable(() -> Optional.ofNullable(session.callTool(request)));
+  }
+
+  private static void closeQuietly(McpSyncClient client) {
+    try {
+      client.close();
+    } catch (RuntimeException e) {
+      logger.debug(
+          "Failed to close replacement MCP sync client ({}).", e.getClass().getSimpleName());
+    }
   }
 }

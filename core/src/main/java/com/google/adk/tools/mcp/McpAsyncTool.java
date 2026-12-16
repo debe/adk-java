@@ -16,21 +16,21 @@
 
 package com.google.adk.tools.mcp;
 
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.JsonBaseModel;
 import com.google.adk.tools.ToolContext;
 import io.modelcontextprotocol.client.McpAsyncClient;
-import io.modelcontextprotocol.spec.McpSchema;
 import io.modelcontextprotocol.spec.McpSchema.CallToolRequest;
+import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
 import io.modelcontextprotocol.spec.McpSchema.Tool;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -85,47 +85,75 @@ public final class McpAsyncTool extends AbstractMcpTool<McpAsyncClient> {
     super(mcpTool, mcpSession, mcpSessionManager, objectMapper, callToolResultMapper);
   }
 
-  private Single<McpSchema.InitializeResult> reinitializeSession() {
-    McpAsyncClient client = this.mcpSessionManager.createAsyncSession();
-    return Single.fromCompletionStage(
-        client
-            .initialize()
-            .doOnSuccess(
-                initResult -> {
-                  logger.debug("Initialize McpAsyncClient Result: {}", initResult);
-                })
-            .doOnError(
-                e -> {
-                  logger.error("Initialize McpAsyncClient Failed: {}", e.getMessage(), e);
-                })
-            .doOnNext(
-                _initResult -> {
-                  this.mcpSession = client;
-                })
-            .toFuture());
-  }
-
   @Override
   public Single<Map<String, Object>> runAsync(Map<String, Object> args, ToolContext toolContext) {
+    return runWithSessionRetry(args, McpAsyncTool::callToolOnSession, this::reinitializeSession);
+  }
+
+  private Single<McpAsyncClient> reinitializeSession(McpAsyncClient failedSession) {
+    return Single.defer(() -> createAndInitializeSession(failedSession));
+  }
+
+  private Single<McpAsyncClient> createAndInitializeSession(McpAsyncClient failedSession) {
+    McpAsyncClient current = this.mcpSession;
+    if (!Objects.equals(current, failedSession)) {
+      return Single.just(current);
+    }
+    McpAsyncClient client =
+        checkNotNull(
+            this.mcpSessionManager.createAsyncSession(),
+            "McpSessionManager returned a null session");
+    AtomicBoolean claimed = new AtomicBoolean();
+    Runnable closeIfUnclaimed =
+        () -> {
+          if (claimed.compareAndSet(false, true)
+              && !Objects.equals(client, failedSession)
+              && !Objects.equals(client, this.mcpSession)) {
+            closeQuietly(client);
+          }
+        };
+    try {
+      return Single.fromPublisher(
+          client
+              .initialize()
+              .doOnSuccess(initResult -> logger.debug("Initialized replacement MCP async client."))
+              .thenReturn(client)
+              .map(initialized ->
+                  claimOrCloseReplacementSession(failedSession, initialized, claimed))
+              .doOnError(e -> closeIfUnclaimed.run())
+              .doOnCancel(closeIfUnclaimed));
+    } catch (Throwable e) {
+      closeIfUnclaimed.run();
+      throw e;
+    }
+  }
+
+  private McpAsyncClient claimOrCloseReplacementSession(
+      McpAsyncClient failedSession, McpAsyncClient initialized, AtomicBoolean claimed) {
+    if (claimed.compareAndSet(false, true)) {
+      McpAsyncClient active = replaceSessionIfUnchanged(failedSession, initialized);
+      if (!Objects.equals(active, initialized) && !Objects.equals(initialized, failedSession)) {
+        closeQuietly(initialized);
+      }
+      return active;
+    }
+    return this.mcpSession;
+  }
+
+  private static Single<Optional<CallToolResult>> callToolOnSession(
+      McpAsyncClient session, CallToolRequest request) {
     return Single.defer(() ->
-            Maybe.fromCompletionStage(
-                    this.mcpSession
-                        .callTool(
-                            new CallToolRequest(
-                                this.name(),
-                                Collections.unmodifiableMap(new LinkedHashMap<>(args)),
-                                /* meta= */ null))
-                        .toFuture())
-                .map(Optional::of)
-                .defaultIfEmpty(Optional.empty()))
-        .retryWhen(errors ->
-            errors
-                .delay(100, MILLISECONDS)
-                .take(3)
-                .doOnNext(error ->
-                    logger.error("Retrying callTool due to: {}", error.getMessage(), error))
-                .flatMapSingle(unused -> this.reinitializeSession()))
-        // Mapped after the retry, so a failing mapper does not call the tool again.
-        .map(callResult -> mapCallResult(callResult.orElse(null)));
+        Maybe.fromCompletionStage(session.callTool(request).toFuture())
+            .map(Optional::of)
+            .defaultIfEmpty(Optional.empty()));
+  }
+
+  private static void closeQuietly(McpAsyncClient client) {
+    try {
+      client.close();
+    } catch (RuntimeException e) {
+      logger.debug(
+          "Failed to close replacement MCP async client ({}).", e.getClass().getSimpleName());
+    }
   }
 }
