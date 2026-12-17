@@ -31,6 +31,7 @@ import static org.junit.Assert.assertThrows;
 
 import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.BaseAgent;
+import com.google.adk.agents.Context;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.agents.LoopAgent;
 import com.google.adk.agents.ParallelAgent;
@@ -59,6 +60,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jspecify.annotations.Nullable;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -645,6 +647,54 @@ public final class RootAgentNodeTest {
     assertThat(lastText(second)).isEqualTo("Helper again.");
     assertThat(helperModel.getRequests()).hasSize(2);
     assertThat(approverModel.getRequests()).hasSize(2);
+  }
+
+  @Test
+  public void resumedPeerHandoffContinuesRunNumbersPastMaxInt() {
+    LlmAgent approver =
+        LlmAgent.builder()
+            .name("approver")
+            .model(
+                TestLlm.create(
+                    createFunctionCallLlmResponse(
+                        "call-1", "pendingTool", ImmutableMap.of("message", "approve?")),
+                    transferTo("helper")))
+            .mode(AgentMode.CHAT)
+            .tools(pendingFunctionTool())
+            .build();
+    LlmAgent helper =
+        LlmAgent.builder()
+            .name("helper")
+            .model(TestLlm.create("First", "Second", "After resume"))
+            .mode(AgentMode.CHAT)
+            .build();
+    RunNodeConfig atLimit = RunNodeConfig.builder().runNumber(Integer.MAX_VALUE).build();
+    LlmAgent coordinator =
+        new LlmAgent(
+            LlmAgent.builder()
+                .name("coordinator")
+                .model(TestLlm.create(transferTo("approver")))
+                .mode(AgentMode.CHAT)
+                .subAgents(helper, approver)) {
+          @Override
+          public Flowable<Event> runNode(Context ctx, @Nullable Object input) {
+            return ctx.runNodeForResult(helper, null, atLimit)
+                .ignoreElement()
+                .andThen(ctx.runNode(helper).ignoreElement())
+                .andThen(Flowable.defer(() -> super.runNode(ctx, input)));
+          }
+        };
+    WorkflowSession session = new WorkflowSession(coordinator);
+
+    ImmutableList<Event> first = session.turn(userText("Hello"));
+    ImmutableList<Event> second =
+        session.turn(answer("call-1", ImmutableMap.of("status", "approved"), "pendingTool"));
+
+    assertThat(pathsOf(first))
+        .containsAtLeast("coordinator@1/helper@2147483647", "coordinator@1/helper@2147483648")
+        .inOrder();
+    assertThat(pathsOf(second)).contains("coordinator@1/helper@2147483649");
+    assertThat(lastText(second)).isEqualTo("After resume");
   }
 
   @Test

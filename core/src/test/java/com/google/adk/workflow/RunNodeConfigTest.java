@@ -31,6 +31,7 @@ public final class RunNodeConfigTest {
     RunNodeConfig config = RunNodeConfig.builder().build();
 
     assertThat(config.runId()).isEmpty();
+    assertThat(config.runNumber()).isEmpty();
     assertThat(config.useAsOutput()).isFalse();
     assertThat(config.useSubBranch()).isFalse();
     assertThat(config.overrideBranch()).isEmpty();
@@ -94,6 +95,35 @@ public final class RunNodeConfigTest {
     IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, builder::build);
 
     assertThat(thrown).hasMessageThat().contains("runId \"12\" must contain a non-digit character");
+  }
+
+  @Test
+  public void runNumber_acceptsPositiveValuesAndCanBeCleared() {
+    RunNodeConfig config = RunNodeConfig.builder().runId("").runNumber(12).build();
+
+    assertThat(config.runId()).isEmpty();
+    assertThat(config.toBuilder().build().runNumber()).hasValue(12);
+    assertThat(config.toBuilder().runNumber(null).build().runNumber()).isEmpty();
+  }
+
+  @Test
+  public void build_rejectsNonPositiveRunNumbers() {
+    for (int runNumber : new int[] {0, -1}) {
+      RunNodeConfig.Builder builder = RunNodeConfig.builder().runNumber(runNumber);
+
+      assertThat(assertThrows(IllegalArgumentException.class, builder::build))
+          .hasMessageThat()
+          .contains("runNumber must be positive");
+    }
+  }
+
+  @Test
+  public void build_rejectsBothARunIdAndRunNumber() {
+    RunNodeConfig.Builder builder = RunNodeConfig.builder().runId("lookup").runNumber(12);
+
+    assertThat(assertThrows(IllegalArgumentException.class, builder::build))
+        .hasMessageThat()
+        .contains("runId and runNumber are mutually exclusive");
   }
 
   @Test

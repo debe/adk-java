@@ -24,6 +24,7 @@ import static com.google.adk.testing.WorkflowTestNodes.interrupting;
 import static com.google.adk.testing.WorkflowTestNodes.throwing;
 import static com.google.adk.testing.WorkflowTestNodes.waitingForOutput;
 import static com.google.adk.testing.WorkflowTestNodes.workflow;
+import static com.google.adk.workflow.WorkflowResumeTesting.interrupt;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.truth.Truth.assertThat;
@@ -37,6 +38,8 @@ import com.google.adk.testing.TestUtils;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import com.google.genai.types.Content;
+import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
@@ -47,6 +50,7 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 import org.jspecify.annotations.Nullable;
 import org.junit.Test;
@@ -294,6 +298,207 @@ public final class DynamicDispatchTest {
   }
 
   @Test
+  public void runNodeForResult_failedDelegateWithUnpublishedOutputReturnsOnlyItsError() {
+    IllegalStateException failure = new IllegalStateException("failed before emitting");
+    Node child =
+        new TestNode(
+            "child",
+            (ctx, input) -> {
+              ctx.requireNodeState().produceOutput("UNPUBLISHED");
+              return Flowable.error(failure);
+            });
+    AtomicReference<NodeRunResult> failed = new AtomicReference<>();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNodeForResult(child, null, USE_AS_OUTPUT)
+                    .doOnSuccess(failed::set)
+                    .map(result -> "FALLBACK")
+                    .toFlowable());
+    Node after = echo("after", "after");
+
+    Context context = run(workflow(new Edge(START, caller), new Edge(caller, after)));
+
+    assertThat(context.requireNodeState().failure()).isEmpty();
+    assertThat(failed.get().error()).hasValue(failure);
+    assertThat(failed.get().errorNodePath()).hasValue("wf@1/caller@1/child@1");
+    assertThat(failed.get().output()).isEmpty();
+    assertThat(failed.get().routes()).isEmpty();
+    assertThat(outputEventAt("wf@1/after@1").output()).hasValue("after:FALLBACK");
+    assertThat(outputs()).doesNotContain("UNPUBLISHED");
+  }
+
+  @Test
+  public void runNodeForResult_failedDelegateReturnsOutputEmittedByItsOwnDelegate() {
+    Node leaf = emitThenFail("leaf", "PUBLISHED");
+    Node child = delegating("child", leaf);
+    AtomicReference<NodeRunResult> failed = new AtomicReference<>();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNodeForResult(child, null, USE_AS_OUTPUT)
+                    .doOnSuccess(failed::set)
+                    .map(result -> "FALLBACK")
+                    .toFlowable());
+    Node after = echo("after", "after");
+
+    Context context = run(workflow(new Edge(START, caller), new Edge(caller, after)));
+
+    assertThat(context.requireNodeState().failure()).isEmpty();
+    assertThat(failed.get().nodePath()).isEqualTo("wf@1/caller@1/child@1");
+    assertThat(failed.get().errorNodePath()).hasValue("wf@1/caller@1/child@1/leaf@1");
+    assertThat(failed.get().error().orElseThrow())
+        .hasMessageThat()
+        .isEqualTo("failed after its output");
+    assertThat(failed.get().output()).hasValue("PUBLISHED");
+    assertThat(outputEventAt("wf@1/after@1").output()).hasValue("after:PUBLISHED");
+    assertThat(outputs()).doesNotContain("FALLBACK");
+  }
+
+  @Test
+  public void runNodeForResult_failedWorkflowReturnsOutputCreditedBeforeFinalization() {
+    Workflow child = workflow("child", new Edge(START, emitThenFail("leaf", "PUBLISHED")));
+    AtomicReference<NodeRunResult> failed = new AtomicReference<>();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNodeForResult(child, null, USE_AS_OUTPUT)
+                    .doOnSuccess(failed::set)
+                    .map(result -> "FALLBACK")
+                    .toFlowable());
+
+    Context context = run(caller);
+
+    assertThat(context.requireNodeState().failure()).isEmpty();
+    assertThat(failed.get().errorNodePath()).hasValue("caller@1/child@1/leaf@1");
+    Event published = outputEventAt("caller@1/child@1/leaf@1");
+    assertThat(outputFor(published))
+        .containsExactly("caller@1/child@1/leaf@1", "caller@1/child@1", "caller@1")
+        .inOrder();
+    assertThat(failed.get().output()).hasValue(published.output().orElseThrow());
+    assertThat(context.requireNodeState().output()).hasValue("PUBLISHED");
+    assertThat(outputs()).doesNotContain("FALLBACK");
+  }
+
+  @Test
+  public void runNodeForResult_failedMessageChildReturnsContentNotTheDroppedOutputField() {
+    Content content = Content.fromParts(Part.fromText("visible text"));
+    Event message =
+        Event.builder()
+            .author("")
+            .content(content)
+            .output("discarded field")
+            .nodeInfo(NodeInfo.builder().messageAsOutput(true).build())
+            .build();
+    Exception failure = new IllegalStateException("failed after the message");
+    Node child =
+        new TestNode(
+            "child", (ctx, input) -> Flowable.just(message).concatWith(Flowable.error(failure)));
+    AtomicReference<NodeRunResult> failed = new AtomicReference<>();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNodeForResult(child, null, DEFAULTS)
+                    .doOnSuccess(failed::set)
+                    .ignoreElement()
+                    .toFlowable());
+
+    Context context = run(caller);
+
+    assertThat(context.requireNodeState().failure()).isEmpty();
+    Event published =
+        eventsAt("caller@1/child@1").stream()
+            .filter(e -> e.content().isPresent())
+            .collect(onlyElement());
+    assertThat(published.output()).isEmpty();
+    assertThat(published.content()).hasValue(content);
+    assertThat(failed.get().output()).hasValue(content);
+    assertThat(failed.get().error()).hasValue(failure);
+  }
+
+  @Test
+  public void runNodeForResult_sharedFailureReleasesAClaimNotCarriedByTheOutputEvent() {
+    IllegalStateException failure = new IllegalStateException("child failed");
+    MaybeSubject<Object> publish = MaybeSubject.create();
+    Node child =
+        new TestNode(
+            "child", (ctx, input) -> publish.toFlowable().concatWith(Flowable.error(failure)));
+    RunNodeConfig named = RunNodeConfig.builder().runId("shared").build();
+    RunNodeConfig delegate = named.toBuilder().useAsOutput(true).build();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                Flowable.mergeArray(
+                        ctx.runNodeForResult(child, null, named).toFlowable(),
+                        ctx.runNodeForResult(child, null, delegate).toFlowable(),
+                        Completable.fromAction(() -> publish.onSuccess("CHILD_OUT")).toFlowable())
+                    .toList()
+                    .map(results -> {
+                      assertThat(
+                              results.stream()
+                                  .map(NodeRunResult::output)
+                                  .collect(toImmutableList()))
+                          .containsExactly(Optional.of("CHILD_OUT"), Optional.of("CHILD_OUT"));
+                      return "FALLBACK";
+                    })
+                    .toFlowable());
+
+    Context context = run(caller);
+
+    assertThat(context.requireNodeState().failure()).isEmpty();
+    assertThat(outputFor(outputEventAt("caller@1/child@shared")))
+        .containsExactly("caller@1/child@shared");
+    assertThat(outputEventAt("caller@1").output()).hasValue("FALLBACK");
+  }
+
+  @Test
+  public void runNodeForResult_failedNonDelegateDoesNotReleaseAnotherCallsClaim() {
+    Node delegate = TestNode.of("delegate");
+    Node child = throwing("child", new IllegalStateException("child failed"));
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNodeForResult(delegate, null, USE_AS_OUTPUT)
+                    .flatMap(unused -> ctx.runNodeForResult(child, null, DEFAULTS))
+                    .map(result -> "DROPPED")
+                    .toFlowable());
+
+    Context context = run(caller);
+
+    assertThat(context.requireNodeState().failure()).isEmpty();
+    assertThat(context.requireNodeState().output()).isEmpty();
+    assertThat(outputs()).doesNotContain("DROPPED");
+  }
+
+  @Test
+  public void runNodeForResult_failedChildDoesNotPropagateItsInterrupt() {
+    IllegalStateException failure = new IllegalStateException("failed after asking");
+    Node child =
+        new TestNode(
+            "child",
+            (ctx, input) -> Flowable.just(interrupt("ask")).concatWith(Flowable.error(failure)));
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNodeForResult(child, null, RAISE_ON_WAIT)
+                    .map(result -> result.error().orElseThrow().getMessage())
+                    .toFlowable());
+
+    Context context = run(caller);
+
+    assertThat(context.requireNodeState().failure()).isEmpty();
+    assertThat(context.requireNodeState().interruptIds()).isEmpty();
+    assertThat(context.requireNodeState().output()).hasValue("failed after asking");
+  }
+
+  @Test
   public void runChild_callerOutputDroppedThenDelegateFailsBeforeEmitting_failsTheFallback() {
     Node child =
         new TestNode(
@@ -494,6 +699,31 @@ public final class DynamicDispatchTest {
     assertThat(context.requireNodeState().interruptIds()).isEmpty();
     assertThat(context.requireNodeState().output()).isEmpty();
     assertThat(outputs()).doesNotContain("AFTER_WAIT");
+  }
+
+  @Test
+  public void runNodeForResult_raiseOnWaitEndsTheCallButDefaultReturnsEmptyOutput() {
+    Node child = waitingForOutput("child");
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNodeForResult(child, null, DEFAULTS)
+                    .map(result -> result.output().orElse("CONTINUED"))
+                    .toFlowable());
+    Node raisingCaller =
+        dispatcher(
+            "raising",
+            (ctx, input) ->
+                ctx.runNodeForResult(child, null, RAISE_ON_WAIT)
+                    .map(result -> "UNREACHABLE")
+                    .toFlowable());
+
+    assertThat(run(caller).requireNodeState().output()).hasValue("CONTINUED");
+    Context context = run(raisingCaller);
+    assertThat(context.requireNodeState().failure()).isEmpty();
+    assertThat(context.requireNodeState().output()).isEmpty();
+    assertThat(outputs()).doesNotContain("UNREACHABLE");
   }
 
   @Test

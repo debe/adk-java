@@ -26,6 +26,7 @@ import com.google.adk.sessions.StateSchemaException;
 import com.google.adk.workflow.DynamicNodeFailedException;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.NodeExecutionState;
+import com.google.adk.workflow.NodeRunResult;
 import com.google.adk.workflow.NodeRunner;
 import com.google.adk.workflow.Route;
 import com.google.adk.workflow.RunNodeConfig;
@@ -483,6 +484,21 @@ public class Context extends ReadonlyContext {
    */
   public final Maybe<Object> runNode(Node node, @Nullable Object nodeInput, RunNodeConfig config) {
     return NodeRunner.runChild(this, node, nodeInput, config);
+  }
+
+  /**
+   * Runs the child as {@link #runNode(Node, Object, RunNodeConfig)} does, returning its result
+   * instead of just its output. A child failure is returned in {@link NodeRunResult#error}, not
+   * thrown. It does not propagate the failed child's interrupts to the caller.
+   *
+   * <p>Interrupts from an otherwise successful child and waits raised by {@link
+   * RunNodeConfig#raiseOnWait} still interrupt this node's run. Where {@code runNode} would
+   * complete empty, the result has no output. Validation errors and cancellation are signaled as in
+   * {@code runNode}.
+   */
+  public final Single<NodeRunResult> runNodeForResult(
+      Node node, @Nullable Object nodeInput, RunNodeConfig config) {
+    return NodeRunner.runChildForResult(this, node, nodeInput, config);
   }
 
   /** The session state behind a workflow node's {@link State}, with read-only views. */

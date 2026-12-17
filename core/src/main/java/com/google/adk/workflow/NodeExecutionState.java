@@ -32,7 +32,7 @@ import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.primitives.Ints;
+import com.google.common.primitives.Longs;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.genai.types.Schema;
 import java.util.Collection;
@@ -75,16 +75,18 @@ public final class NodeExecutionState {
   // This node's state schema, or else the nearest ancestor's.
   private final @Nullable Schema stateSchema;
   private final Map<String, @Nullable Object> resumeInputs;
-  private final ConcurrentMap<String, Integer> childRunCounts;
+  private final ConcurrentMap<String, Long> childRunCounts;
   private final ConcurrentMap<String, NodeRunner.SharedChildRun> childRuns;
   // Paths of runs started but not finished in this turn, shared under one root and its attempts.
   private final Set<String> unfinishedNodePaths;
   // Paths of runs that failed this turn and have not finished cleanly since, shared the same way.
   private final Set<String> failedNodePaths;
   // Run counts of the nodes that run beside this run's root, shared under the root.
-  private final ConcurrentMap<String, Integer> topLevelRunCounts;
+  private final ConcurrentMap<String, Long> topLevelRunCounts;
   private final Set<String> interruptIds = new CopyOnWriteArraySet<>();
   private final AtomicReference<OutputState> outputState = new AtomicReference<>(NO_OUTPUT);
+  // The actual event payload, independent of the live value used by runNode and the scheduler.
+  private volatile @Nullable Object publishedOutput;
   // Set once the node drops its own output because a useAsOutput child holds the output.
   private final AtomicBoolean droppedOwnOutput = new AtomicBoolean();
   private final ActivationScope scope;
@@ -144,6 +146,7 @@ public final class NodeExecutionState {
         node.stateSchema().orElse(parentState == null ? null : parentState.stateSchema);
     NodeExecutionState previousAttempt = builder.previousAttempt;
     this.attemptCount = previousAttempt == null ? 1 : previousAttempt.attemptCount + 1;
+    this.publishedOutput = previousAttempt == null ? null : previousAttempt.publishedOutput;
     // A hop at the top shares the root's records, so its run IDs and paths cannot collide.
     NodeExecutionState turnRecords =
         parentState != null
@@ -473,7 +476,13 @@ public final class NodeExecutionState {
 
   /** Returns the next run ID for a child node named {@code name}, counting from {@code "1"}. */
   String nextChildRunId(String name) {
-    return String.valueOf(childRunCounts.merge(name, 1, Integer::sum));
+    return String.valueOf(childRunCounts.merge(name, 1L, Long::sum));
+  }
+
+  /** Takes an explicit numeric run ID without lowering the generated counter for {@code name}. */
+  String takeChildRunNumber(String name, int runNumber) {
+    childRunCounts.merge(name, (long) runNumber, Math::max);
+    return String.valueOf(runNumber);
   }
 
   /** Records that this run ended because a child waits for input. */
@@ -487,7 +496,7 @@ public final class NodeExecutionState {
   }
 
   /** Returns the run counts of the nodes that run at the top of the invocation. */
-  ConcurrentMap<String, Integer> topLevelRunCounts() {
+  ConcurrentMap<String, Long> topLevelRunCounts() {
     return topLevelRunCounts;
   }
 
@@ -497,13 +506,13 @@ public final class NodeExecutionState {
    * when it has none.
    */
   static String nextTopLevelRunId(
-      ConcurrentMap<String, Integer> runCounts, @Nullable String parentPath, String name) {
+      ConcurrentMap<String, Long> runCounts, @Nullable String parentPath, String name) {
     String key = parentPath == null ? name : parentPath + "/" + name;
-    return String.valueOf(runCounts.merge(key, 1, Integer::sum));
+    return String.valueOf(runCounts.merge(key, 1L, Long::sum));
   }
 
   /** Records each run on {@code path}, such as {@code a@1/b@2}, as taken in {@code runCounts}. */
-  static void takeRunsOnPath(ConcurrentMap<String, Integer> runCounts, String path) {
+  static void takeRunsOnPath(ConcurrentMap<String, Long> runCounts, String path) {
     String prefix = null;
     for (String segment : Splitter.on('/').split(path)) {
       int at = segment.lastIndexOf('@');
@@ -512,8 +521,8 @@ public final class NodeExecutionState {
       }
       String name = segment.substring(0, at);
       // A run ID that isn't a count, such as a caller's own, takes no count.
-      Integer run = Ints.tryParse(segment.substring(at + 1));
-      if (run != null) {
+      Long run = Longs.tryParse(segment.substring(at + 1));
+      if (run != null && run > 0) {
         runCounts.merge(prefix == null ? name : prefix + "/" + name, run, Math::max);
       }
       prefix = prefix == null ? segment : prefix + "/" + segment;
@@ -603,6 +612,21 @@ public final class NodeExecutionState {
   /** Returns the parent's state if this run's output is also the parent's, or null. */
   @Nullable NodeExecutionState outputParent() {
     return outputParent;
+  }
+
+  /** Returns the last output an event carried for this run, even if its finalization failed. */
+  Optional<Object> publishedOutput() {
+    return Optional.ofNullable(publishedOutput);
+  }
+
+  /** Marks live output as emitted and records the dispatched payload for each credited run. */
+  void markOutputEmitted(ImmutableList<String> credited, Object payload) {
+    for (NodeExecutionState owner = this;
+        owner != null && credited.contains(owner.nodePath);
+        owner = owner.outputParent) {
+      owner.publishedOutput = payload;
+    }
+    markOutputEmitted();
   }
 
   /** Returns whether an event has carried the node's own or delegated output. */

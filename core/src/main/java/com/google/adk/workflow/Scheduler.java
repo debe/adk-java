@@ -546,8 +546,9 @@ final class Scheduler {
           // A node that delegated to this workflow gets, and replays, the output from this event.
           if (workflowState.isDelegatedToANode()) {
             outputSent =
-                Completable.defer(() -> send(checkedOutputEvent(checked)))
-                    .doOnComplete(workflowState::markOutputEmitted);
+                Completable.defer(() ->
+                    NodeRunner.sendEvent(
+                        workflowState, checkedOutputEvent(checked), /* carriesOutput= */ true));
           } else {
             workflowState.markOutputEmitted();
           }
@@ -566,17 +567,17 @@ final class Scheduler {
   }
 
   /**
-   * Returns a builder of the event carrying the workflow's checked output for the workflow and for
-   * each node in its {@code outputFor}.
+   * Returns the workflow's checked output event, with credit for the runs in its {@code outputFor}.
    */
-  private Event.Builder checkedOutputEvent(Object checked) {
+  private Event checkedOutputEvent(Object checked) {
     return workflowEvent(context.invocationContext().branch().orElse(null))
         .output(checked)
         .nodeInfo(
             NodeInfo.builder()
                 .path(workflowState.nodePath())
                 .outputFor(workflowState.outputFor())
-                .build());
+                .build())
+        .build();
   }
 
   /** Returns the longest segment prefix that the dot-separated {@code branches} share, if any. */

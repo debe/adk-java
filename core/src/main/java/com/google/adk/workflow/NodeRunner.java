@@ -47,6 +47,7 @@ import io.reactivex.rxjava3.core.Scheduler;
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.disposables.CompositeDisposable;
 import io.reactivex.rxjava3.disposables.Disposable;
+import io.reactivex.rxjava3.functions.Action;
 import io.reactivex.rxjava3.observers.DisposableSingleObserver;
 import io.reactivex.rxjava3.plugins.RxJavaPlugins;
 import io.reactivex.rxjava3.processors.FlowableProcessor;
@@ -236,11 +237,27 @@ public final class NodeRunner {
    */
   public static Maybe<Object> runChild(
       Context parent, Node node, @Nullable Object nodeInput, RunNodeConfig config) {
+    return runChild(parent, node, nodeInput, config, /* reservedRunId= */ null);
+  }
+
+  /**
+   * Runs {@code node} as {@link Context#runNodeForResult} describes. Public only for {@link
+   * Context}.
+   */
+  public static Single<NodeRunResult> runChildForResult(
+      Context parent, Node node, @Nullable Object nodeInput, RunNodeConfig config) {
     checkNotNull(parent);
     checkNotNull(node);
     checkNotNull(config);
-    return Maybe.defer(
-        () -> startChild(parent, node, nodeInput, config, /* reservedRunId= */ null));
+    return Single.defer(() ->
+            startChild(
+                parent,
+                node,
+                nodeInput,
+                config,
+                /* reservedRunId= */ null,
+                /* returnFailure= */ true))
+        .map(NodeRunner::toRunResult);
   }
 
   /**
@@ -249,22 +266,30 @@ public final class NodeRunner {
    * config} must leave its run ID unset.
    */
   static Maybe<Object> runChild(
-      Context parent, Node node, @Nullable Object nodeInput, RunNodeConfig config, String runId) {
-    checkNotNull(parent);
-    checkNotNull(node);
-    checkNotNull(config);
-    checkNotNull(runId);
-    checkArgument(config.runId().isEmpty(), "The config sets its own run ID.");
-    return Maybe.defer(() -> startChild(parent, node, nodeInput, config, runId));
-  }
-
-  /** Runs {@code node} as a child of {@code parent} and turns the child's run into its result. */
-  private static Maybe<Object> startChild(
       Context parent,
       Node node,
       @Nullable Object nodeInput,
       RunNodeConfig config,
       @Nullable String reservedRunId) {
+    checkNotNull(parent);
+    checkNotNull(node);
+    checkNotNull(config);
+    checkArgument(
+        reservedRunId == null || (config.runId().isEmpty() && config.runNumber().isEmpty()),
+        "The config sets its own run ID.");
+    return Single.defer(() ->
+            startChild(parent, node, nodeInput, config, reservedRunId, /* returnFailure= */ false))
+        .flatMapMaybe(child -> Maybe.fromOptional(child.requireNodeState().output()));
+  }
+
+  /** Runs {@code node} as a child of {@code parent} and turns the child's run into its result. */
+  private static Single<Context> startChild(
+      Context parent,
+      Node node,
+      @Nullable Object nodeInput,
+      RunNodeConfig config,
+      @Nullable String reservedRunId,
+      boolean returnFailure) {
     NodeExecutionState parentState = parent.requireNodeState();
     // As in Kotlin, a body whose emit was rejected starts no child, nor takes a run ID.
     parentState.throwIfBodyRejected();
@@ -279,6 +304,7 @@ public final class NodeRunner {
     // A workflow takes its output from its terminal node, so it never delegates it to a child.
     boolean delegatesOutput = config.useAsOutput() && !(parentState.node() instanceof Workflow);
     String givenRunId = reservedRunId != null ? reservedRunId : config.runId().orElse(null);
+    Optional<Integer> runNumber = config.runNumber();
     // Under the scope's lock, so that, as in Kotlin, an ended attempt starts no child run, claims
     // nothing and takes no run ID from the retry. A call that takes one just before the end is
     // rejected as it starts, like any child canceled as it starts. A failed claim takes no run ID.
@@ -289,10 +315,15 @@ public final class NodeRunner {
               if (delegatesOutput) {
                 parentState.claimOutputDelegation();
               }
-              return givenRunId != null ? givenRunId : parentState.nextChildRunId(name);
+              if (givenRunId != null) {
+                return givenRunId;
+              }
+              return runNumber.isPresent()
+                  ? parentState.takeChildRunNumber(name, runNumber.get())
+                  : parentState.nextChildRunId(name);
             });
     if (runId.isEmpty()) {
-      return NodeRunner.<Object>callerEnded(parentState.node().name()).toMaybe();
+      return callerEnded(parentState.node().name());
     }
     // Checked after the run ID, as in Kotlin, so a rejected input fails the caller, still uses up
     // its run ID and runs no child.
@@ -311,8 +342,8 @@ public final class NodeRunner {
             parentState.releaseOutputDelegation();
           }
         })
-        .flatMapMaybe(
-            child -> childResult(parent, node, child, delegatesOutput, config.raiseOnWait()));
+        .doOnSuccess(child ->
+            childResult(parent, node, child, delegatesOutput, config.raiseOnWait(), returnFailure));
   }
 
   /**
@@ -609,7 +640,7 @@ public final class NodeRunner {
 
   /** Records the runs on the node paths of this invocation's events in {@code runCounts}. */
   private static void takeRecordedRuns(
-      ConcurrentMap<String, Integer> runCounts, InvocationContext context) {
+      ConcurrentMap<String, Long> runCounts, InvocationContext context) {
     for (Event event : context.session().immutableEvents()) {
       if (context.invocationId().equals(event.invocationId())) {
         event
@@ -735,15 +766,16 @@ public final class NodeRunner {
   }
 
   /**
-   * Returns the child's output, or fails with the child's failure or with an interrupt, which the
-   * caller takes on as its own.
+   * Applies the child's outcome to the caller. An interrupt always propagates unless the child
+   * failed; the caller can opt to receive a failed child's context instead of raising its failure.
    */
-  private static Maybe<Object> childResult(
+  private static void childResult(
       Context parent,
       Node startedNode,
       Context child,
       boolean delegatesOutput,
-      boolean raiseOnWait) {
+      boolean raiseOnWait,
+      boolean returnFailure) {
     NodeExecutionState parentState = parent.requireNodeState();
     NodeExecutionState childState = child.requireNodeState();
     if (child.eventActions().skipSummarization().orElse(false)) {
@@ -755,15 +787,17 @@ public final class NodeRunner {
       if (delegatesOutput) {
         parentState.releaseOutputDelegation();
       }
-      return Maybe.error(
-          new DynamicNodeFailedException(
-              childState.node().name(), failure.get(), childState.failureNodePath().orElseThrow()));
+      if (!returnFailure) {
+        throw new DynamicNodeFailedException(
+            childState.node().name(), failure.get(), childState.failureNodePath().orElseThrow());
+      }
+      return;
     }
     ImmutableSet<String> interruptIds = childState.interruptIds();
     if (!interruptIds.isEmpty()) {
       // The caller waits as well, and reruns on resume to collect the child's output.
       parentState.addInterruptIds(interruptIds);
-      return Maybe.error(new NodeInterruptedException());
+      throw new NodeInterruptedException();
     }
     Node childNode = childState.node();
     // After a handoff, the child context holds the target rather than the started node.
@@ -777,7 +811,7 @@ public final class NodeRunner {
     // A handoff target that stopped on a waiting child, such as a task that asks, still waits.
     boolean targetWaits = !isStartedNode && childState.waitsOnChild();
     if (raiseOnWait && (leftWaiting || targetWaits)) {
-      return Maybe.error(new NodeInterruptedException());
+      throw new NodeInterruptedException();
     }
     // No event of this run carries a delegate's replayed or shared output, so the caller emits it.
     Optional<Object> output = childState.output();
@@ -791,7 +825,19 @@ public final class NodeRunner {
         parentState.adoptReplayedOutput(output.get());
       }
     }
-    return Maybe.fromOptional(output);
+  }
+
+  private static NodeRunResult toRunResult(Context child) {
+    NodeExecutionState state = child.requireNodeState();
+    Optional<Exception> failure = state.failure();
+    return new AutoValue_NodeRunResult(
+        failure.isEmpty() ? state.output() : state.publishedOutput(),
+        state.selectedRoutes(),
+        child.invocationContext().branch(),
+        state.runId(),
+        state.nodePath(),
+        failure,
+        state.failureNodePath());
   }
 
   /**
@@ -1203,11 +1249,20 @@ public final class NodeRunner {
       Event stamped =
           stamp(context, messageAsOutput ? event.toBuilder().output(null).build() : event);
       Event outgoing = stamped.partial().orElse(false) ? stamped : withPendingDeltas(stamped);
+      Action recordOutput =
+          outgoing.output().isPresent() || messageAsOutput
+              ? outputAcknowledgment(nodeState, outgoing)
+              : null;
       return eventSink
           .send(outgoing, /* nodeFailure= */ null)
           .doOnComplete(() -> {
+            // A subscriber may discard the output while processing this event.
             if (outgoing.output().isPresent() || messageAsOutput) {
-              nodeState.markOutputEmitted();
+              if (recordOutput != null) {
+                recordOutput.run();
+              } else {
+                nodeState.markOutputEmitted();
+              }
             }
             // Releases a body that waits in Context.emit for this event.
             nodeState.markProcessed(outgoing);
@@ -1242,17 +1297,8 @@ public final class NodeRunner {
                               .route(pendingRoute ? nodeState.selectedRoutes().get() : null)
                               .build())
                       .build()));
-      return eventSink
-          .send(event, /* nodeFailure= */ null)
-          .doOnComplete(
-              () -> {
-                if (pendingOutput) {
-                  nodeState.markOutputEmitted();
-                }
-                if (pendingRoute) {
-                  nodeState.markRoutesEmitted();
-                }
-              });
+      Completable sent = sendEvent(nodeState, event, pendingOutput);
+      return pendingRoute ? sent.doOnComplete(nodeState::markRoutesEmitted) : sent;
     }
 
     /**
@@ -1289,6 +1335,22 @@ public final class NodeRunner {
         from.remove(entry.getKey(), entry.getValue());
       }
     }
+  }
+
+  /** Sends an event, recording any credited output only after dispatch completes. */
+  static Completable sendEvent(NodeExecutionState state, Event event, boolean carriesOutput) {
+    if (!carriesOutput) {
+      return state.eventSink().send(event, /* nodeFailure= */ null);
+    }
+    Action recordOutput = outputAcknowledgment(state, event);
+    return state.eventSink().send(event, /* nodeFailure= */ null).doOnComplete(recordOutput);
+  }
+
+  private static Action outputAcknowledgment(NodeExecutionState state, Event event) {
+    // Plugins and subscribers can change the event before the sink acknowledges it.
+    ImmutableList<String> credited = event.nodeInfo().orElseThrow().outputFor();
+    Object payload = event.output().orElseGet(() -> event.content().orElseThrow());
+    return () -> state.markOutputEmitted(credited, payload);
   }
 
   /** Returns an error event for {@code failure}, attributed to {@code run}. */

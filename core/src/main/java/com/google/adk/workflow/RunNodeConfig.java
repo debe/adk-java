@@ -18,23 +18,35 @@ package com.google.adk.workflow;
 
 import static com.google.common.base.Preconditions.checkArgument;
 
+import com.google.adk.agents.Context;
 import com.google.auto.value.AutoValue;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.util.Optional;
 import org.jspecify.annotations.Nullable;
 
-/** Configuration for running a child node with {@link com.google.adk.agents.Context#runNode}. */
-@AutoValue
+/**
+ * Configuration for running a child node with {@link Context#runNode} or {@link
+ * Context#runNodeForResult}.
+ */
 public abstract class RunNodeConfig {
 
   /**
    * Returns the ID of the child's run, which names the run in node paths and branches. A child that
    * already recorded an output under the same ID, in this run of the caller or in an earlier turn,
    * returns it without running again; one that finished without an output may run again. When this
-   * ID is empty, the child receives the next number among the caller's runs of nodes with the same
-   * name, in call order, so concurrent children need explicit IDs.
+   * ID and {@link #runNumber} are empty, the child receives the next number among the caller's runs
+   * of nodes with the same name, in call order, so concurrent children need explicit IDs.
    */
   public abstract Optional<String> runId();
+
+  /**
+   * Returns the explicit positive numeric run ID, if any. Taking this ID raises the caller's
+   * generated counter for the child's name to at least this number. It follows the same sharing and
+   * replay rules as {@link #runId}.
+   */
+  public Optional<Integer> runNumber() {
+    return Optional.empty();
+  }
 
   /**
    * Returns whether the child's output is also the caller's output. When true, an output the caller
@@ -64,7 +76,7 @@ public abstract class RunNodeConfig {
   public abstract boolean raiseOnWait();
 
   public static Builder builder() {
-    return new AutoValue_RunNodeConfig.Builder()
+    return new AutoValue_RunNodeConfig_Value.Builder()
         .useAsOutput(false)
         .useSubBranch(false)
         .raiseOnWait(false);
@@ -73,17 +85,20 @@ public abstract class RunNodeConfig {
   public abstract Builder toBuilder();
 
   /** Builder for {@link RunNodeConfig}. */
-  @AutoValue.Builder
   public abstract static class Builder {
 
     /**
      * Sets the ID of the child's run, which must contain a non-digit character and must not contain
-     * {@code /}, {@code @}, or {@code .}; null or empty generates an ID.
+     * {@code /}, {@code @}, or {@code .}. Null or empty leaves the string ID unset.
      */
     @CanIgnoreReturnValue
     public abstract Builder runId(@Nullable String runId);
 
     abstract Optional<String> runId();
+
+    /** Sets a positive numeric run ID, exclusive with {@link #runId}; null leaves it unset. */
+    @CanIgnoreReturnValue
+    public abstract Builder runNumber(@Nullable Integer runNumber);
 
     @CanIgnoreReturnValue
     public abstract Builder useAsOutput(boolean useAsOutput);
@@ -106,13 +121,17 @@ public abstract class RunNodeConfig {
      * Builds the config.
      *
      * @throws IllegalArgumentException if the run ID has no non-digit character or contains {@code
-     *     /}, {@code @}, or {@code .}.
+     *     /}, {@code @}, or {@code .}, the run number is not positive, or both are set.
      */
     public final RunNodeConfig build() {
       if (runId().map(String::isEmpty).orElse(false)) {
         runId(null);
       }
       RunNodeConfig config = autoBuild();
+      checkArgument(
+          config.runId().isEmpty() || config.runNumber().isEmpty(),
+          "runId and runNumber are mutually exclusive.");
+      checkArgument(config.runNumber().orElse(1) > 0, "runNumber must be positive.");
       config
           .runId()
           .ifPresent(
@@ -128,6 +147,21 @@ public abstract class RunNodeConfig {
                     runId);
               });
       return config;
+    }
+  }
+
+  @AutoValue
+  abstract static class Value extends RunNodeConfig {
+    @Override
+    public abstract Optional<Integer> runNumber();
+
+    @Override
+    public abstract Builder toBuilder();
+
+    @AutoValue.Builder
+    abstract static class Builder extends RunNodeConfig.Builder {
+      @Override
+      abstract Value autoBuild();
     }
   }
 }

@@ -24,6 +24,13 @@ import static com.google.adk.testing.WorkflowTestNodes.interrupting;
 import static com.google.adk.testing.WorkflowTestNodes.throwing;
 import static com.google.adk.testing.WorkflowTestNodes.waitingForOutput;
 import static com.google.adk.testing.WorkflowTestNodes.workflow;
+import static com.google.adk.workflow.WorkflowResumeTesting.answer;
+import static com.google.adk.workflow.WorkflowResumeTesting.captureInput;
+import static com.google.adk.workflow.WorkflowResumeTesting.go;
+import static com.google.adk.workflow.WorkflowResumeTesting.longRunningAsk;
+import static com.google.adk.workflow.WorkflowResumeTesting.pathsOf;
+import static com.google.adk.workflow.WorkflowResumeTesting.replyInput;
+import static com.google.adk.workflow.WorkflowResumeTesting.retrying;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.truth.Truth.assertThat;
@@ -36,6 +43,7 @@ import com.google.adk.events.EventActions;
 import com.google.adk.runner.Runner;
 import com.google.adk.sessions.Session;
 import com.google.adk.testing.TestNode;
+import com.google.adk.workflow.WorkflowResumeTesting.WorkflowSession;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -48,7 +56,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.stream.IntStream;
 import org.jspecify.annotations.Nullable;
 import org.junit.Test;
@@ -106,6 +116,262 @@ public final class DynamicWorkflowTest {
     result.assertCompleted();
     assertThat(result.outputEventAt("wf@1/dispatcher@1/child@custom").output())
         .hasValue("echo:null");
+  }
+
+  @Test
+  public void runNode_acceptsAConfigSubclassWithoutRunNumber() {
+    RunNodeConfig legacy =
+        new RunNodeConfig() {
+          @Override
+          public Optional<String> runId() {
+            return Optional.of("legacy");
+          }
+
+          @Override
+          public boolean useAsOutput() {
+            return false;
+          }
+
+          @Override
+          public boolean useSubBranch() {
+            return true;
+          }
+
+          @Override
+          public Optional<String> overrideBranch() {
+            return Optional.of("branch");
+          }
+
+          @Override
+          public Optional<String> overrideIsolationScope() {
+            return Optional.empty();
+          }
+
+          @Override
+          public boolean raiseOnWait() {
+            return false;
+          }
+
+          @Override
+          public Builder toBuilder() {
+            return RunNodeConfig.builder()
+                .runId("legacy")
+                .useSubBranch(true)
+                .overrideBranch("branch");
+          }
+        };
+    Content content = Content.fromParts(Part.fromText("published message"));
+    Node child =
+        new TestNode(
+            "child",
+            (ctx, input) ->
+                Flowable.just(
+                    newEvent()
+                        .content(content)
+                        .output("live value")
+                        .nodeInfo(NodeInfo.builder().messageAsOutput(true).build())
+                        .build()));
+
+    RunResult result = run(returning("caller", child, legacy));
+
+    result.assertCompleted();
+    Event published = result.eventAt("caller@1/child@legacy");
+    assertThat(published.branch()).hasValue("branch.child@legacy");
+    assertThat(published.content()).hasValue(content);
+    assertThat(published.output()).isEmpty();
+    assertThat(result.outputEventAt("caller@1").output()).hasValue("live value");
+  }
+
+  @Test
+  public void childOutputSurvivesSubscriberClearingNodeInfoBeforeAcknowledgment() {
+    Node legacy =
+        new TestNode(
+            "legacy",
+            (ctx, input) -> {
+              ctx.requireNodeState().produceOutput("legacy output");
+              return Flowable.empty();
+            });
+    Node failing = emitThenFail("failing", "published output");
+    RunNodeConfig defaults = RunNodeConfig.builder().build();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNode(legacy)
+                    .toSingle()
+                    .flatMap(previous ->
+                        ctx.runNodeForResult(failing, null, defaults)
+                            .map(result ->
+                                ImmutableList.of(previous, result.output().orElseThrow())))
+                    .toFlowable());
+    List<String> changed = new ArrayList<>();
+
+    RunResult result =
+        run(
+            caller,
+            event -> {
+              String path = pathOf(event);
+              if (event.output().isPresent() && !path.equals("caller@1")) {
+                changed.add(path);
+                event.setNodeInfo(null);
+              }
+            });
+
+    result.assertCompleted();
+    assertThat(changed).containsExactly("caller@1/legacy@1", "caller@1/failing@1").inOrder();
+    assertThat(result.outputEventAt("caller@1").output())
+        .hasValue(ImmutableList.of("legacy output", "published output"));
+  }
+
+  @Test
+  public void failedDelegationAllowsFallbackWhenSubscriberDiscardsChildOutput() {
+    Node child = emitThenFail("child", "DISCARDED");
+    Node legacy = handling("legacy", child, USE_AS_OUTPUT, "legacy fallback");
+    Node structured =
+        dispatcher(
+            "structured",
+            (ctx, input) ->
+                ctx.runNodeForResult(child, null, USE_AS_OUTPUT)
+                    .map(result -> result.output().orElse("result fallback"))
+                    .toFlowable());
+    List<String> changed = new ArrayList<>();
+
+    RunResult result =
+        run(
+            workflow(new Edge(START, legacy), new Edge(legacy, structured)),
+            event -> {
+              String path = pathOf(event);
+              if (path.endsWith("/child@1") && event.output().isPresent()) {
+                changed.add(path);
+                event.setOutput(null);
+              }
+            });
+
+    result.assertCompleted();
+    assertThat(changed)
+        .containsExactly("wf@1/legacy@1/child@1", "wf@1/structured@1/child@1")
+        .inOrder();
+    assertThat(result.outputEventAt("wf@1/legacy@1").output()).hasValue("legacy fallback");
+    assertThat(result.outputEventAt("wf@1/structured@1").output()).hasValue("result fallback");
+    assertThat(
+            result.storedOutputEvents().stream()
+                .map(DynamicWorkflowTest::pathOf)
+                .collect(toImmutableList()))
+        .containsNoneIn(changed);
+  }
+
+  @Test
+  public void runNodeForResult_returnsOutputRoutesAndRunIdentity() {
+    Route route = new Route.Tag("next");
+    Node child =
+        new TestNode(
+            "child",
+            (ctx, input) -> {
+              ctx.routes("route".equals(input) ? ImmutableList.of(route) : ImmutableList.of());
+              return Flowable.just(input);
+            });
+    RunNodeConfig config =
+        RunNodeConfig.builder().runNumber(8).overrideBranch("branch").useSubBranch(true).build();
+    AtomicReference<NodeRunResult> routed = new AtomicReference<>();
+    AtomicReference<NodeRunResult> explicitlyEmpty = new AtomicReference<>();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNodeForResult(child, "route", config)
+                    .doOnSuccess(routed::set)
+                    .flatMap(unused ->
+                        ctx.runNodeForResult(child, "no route", RunNodeConfig.builder().build()))
+                    .doOnSuccess(explicitlyEmpty::set)
+                    .map(result -> result.output().orElseThrow())
+                    .toFlowable());
+
+    RunResult result = run(workflow(new Edge(START, caller)));
+
+    result.assertCompleted();
+    assertThat(routed.get().output()).hasValue("route");
+    assertThat(routed.get().routes()).hasValue(ImmutableList.of(route));
+    assertThat(routed.get().branch()).hasValue("branch.child@8");
+    assertThat(routed.get().runId()).isEqualTo("8");
+    assertThat(routed.get().nodePath()).isEqualTo("wf@1/caller@1/child@8");
+    assertThat(routed.get().error()).isEmpty();
+    assertThat(routed.get().errorNodePath()).isEmpty();
+    assertThat(explicitlyEmpty.get().routes()).hasValue(ImmutableList.of());
+    assertThat(result.outputEventAt("wf@1/caller@1").output()).hasValue("no route");
+  }
+
+  @Test
+  public void runNodeForResult_explicitNumbersShareTheRunAndNeverLowerTheCounter() {
+    Node child = echo("child", "echo");
+    RunNodeConfig high = RunNodeConfig.builder().runNumber(Integer.MAX_VALUE).build();
+    RunNodeConfig low = RunNodeConfig.builder().runNumber(2).build();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNodeForResult(child, "high", high)
+                    .flatMap(first ->
+                        ctx.runNodeForResult(child, "ignored", high)
+                            .map(replayed -> replayed.output().orElseThrow()))
+                    .flatMapMaybe(replayed ->
+                        ctx.runNode(child, "low", low)
+                            .flatMap(lower ->
+                                ctx.runNode(child, "auto")
+                                    .map(auto -> ImmutableList.of(replayed, lower, auto))))
+                    .toFlowable());
+
+    RunResult result = run(workflow(new Edge(START, caller)));
+
+    result.assertCompleted();
+    assertThat(result.pathsContaining("/child@"))
+        .containsExactly(
+            "wf@1/caller@1/child@2147483647",
+            "wf@1/caller@1/child@2",
+            "wf@1/caller@1/child@2147483648")
+        .inOrder();
+    assertThat(result.outputEventAt("wf@1/caller@1").output())
+        .hasValue(ImmutableList.of("echo:high", "echo:low", "echo:auto"));
+  }
+
+  @Test
+  public void runNodeForResult_retryKeepsTheCounterAfterAnExplicitNumber() {
+    Node child = echo("child", "echo");
+    RunNodeConfig high = RunNodeConfig.builder().runNumber(8).build();
+    Node caller =
+        new Node() {
+          @Override
+          public String name() {
+            return "caller";
+          }
+
+          @Override
+          public boolean rerunOnResume() {
+            return true;
+          }
+
+          @Override
+          public NodeConfig config() {
+            return retrying(2);
+          }
+
+          @Override
+          public Flowable<?> runNode(Context ctx, @Nullable Object input) {
+            if (ctx.attemptCount() == 1) {
+              return ctx.runNodeForResult(child, "first", high)
+                  .ignoreElement()
+                  .andThen(Flowable.error(new IllegalStateException("retry")));
+            }
+            return ctx.runNode(child, "second").toFlowable();
+          }
+        };
+
+    RunResult result = run(workflow(new Edge(START, caller)));
+
+    result.assertCompleted();
+    assertThat(result.pathsContaining("/child@"))
+        .containsExactly("wf@1/caller@1/child@8", "wf@1/caller@1/child@9")
+        .inOrder();
+    assertThat(result.outputEventAt("wf@1/caller@1").output()).hasValue("echo:second");
   }
 
   @Test
@@ -581,6 +847,40 @@ public final class DynamicWorkflowTest {
   }
 
   @Test
+  public void runNodeForResult_resumesTheInterruptAndReplaysEarlierOutput() {
+    AtomicInteger completedRuns = new AtomicInteger();
+    Node completed =
+        new TestNode("child", (ctx, input) -> Flowable.just(completedRuns.incrementAndGet()));
+    Node ask = longRunningAsk("child", "ask_1");
+    RunNodeConfig earlier = RunNodeConfig.builder().runNumber(8).build();
+    RunNodeConfig defaults = RunNodeConfig.builder().build();
+    Node caller =
+        dispatcher(
+            "caller",
+            (ctx, input) ->
+                ctx.runNodeForResult(completed, null, earlier)
+                    .flatMap(previous ->
+                        ctx.runNodeForResult(ask, null, defaults)
+                            .map(current ->
+                                ImmutableList.of(
+                                    previous.output().orElseThrow(),
+                                    current.output().orElseThrow())))
+                    .toFlowable());
+    WorkflowSession session =
+        new WorkflowSession(
+            workflow(new Edge(START, caller), new Edge(caller, captureInput("reply"))));
+
+    ImmutableList<Event> first = session.turn(go());
+    ImmutableList<Event> second = session.turn(answer("ask_1", ImmutableMap.of("v", 1)));
+
+    assertThat(pathsOf(first)).contains("wf@1/caller@1/child@9");
+    assertThat(pathsOf(first)).doesNotContain("wf@1/reply@1");
+    assertThat(pathsOf(second)).doesNotContain("wf@1/caller@1/child@8");
+    assertThat(completedRuns.get()).isEqualTo(1);
+    assertThat(replyInput(second)).isEqualTo(ImmutableList.of(1, ImmutableMap.of("v", 1)));
+  }
+
+  @Test
   public void runNode_waitForOutputChildWithoutAnOutput_completesEmpty() {
     Node dispatcher =
         dispatcher(
@@ -692,12 +992,17 @@ public final class DynamicWorkflowTest {
 
   /** Runs {@code root} as an app's root node through a {@link Runner}. */
   private static RunResult run(Node root) {
+    return run(root, unused -> {});
+  }
+
+  private static RunResult run(Node root, Consumer<Event> onEvent) {
     Runner runner = Runner.builder().app(App.builder().name(APP).rootNode(root).build()).build();
     Session session = runner.sessionService().createSession(APP, USER).blockingGet();
     List<Event> events = new ArrayList<>();
     AtomicReference<Throwable> error = new AtomicReference<>();
     runner
         .runAsync(USER, session.id(), Content.fromParts(Part.fromText("go")))
+        .doOnNext(onEvent::accept)
         .timeout(30, TimeUnit.SECONDS)
         .blockingSubscribe(events::add, error::set);
     Session stored =
