@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.0.1](https://github.com/google/adk-java/compare/v2.0.0...v2.0.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **models:** warn when the stream aggregator drops a different call ([467437a](https://github.com/google/adk-java/commit/467437a06c9cd3b18e5b01ae160d06afa86569d8))
+* **skills:** discover resources in executable JAR classpaths ([dc89397](https://github.com/google/adk-java/commit/dc89397d2cf6c5585c79f7da1d6976c5bd61b1a3)), closes [#1895](https://github.com/google/adk-java/issues/1895)
+* **spring-ai:** preserve reasoning content across model turns ([a4cab42](https://github.com/google/adk-java/commit/a4cab42d3a09446fb5421aa9bae5eb066062c6b7))
+* **tokt:** keep name-derived live capabilities on Java models ([e932a95](https://github.com/google/adk-java/commit/e932a9519eb75ed9bdf5e806f40113aa51fdb6b9))
+
 ## [2.0.0](https://github.com/google/adk-java/compare/v1.16.0...v2.0.0) (2026-12-11)
 
 
