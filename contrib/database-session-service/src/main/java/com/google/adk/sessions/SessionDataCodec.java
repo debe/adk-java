@@ -224,11 +224,15 @@ final class SessionDataCodec {
    *     holds a value that cannot be written as JSON
    */
   String writeEvent(Event event) {
+    return writeEvent(event, null);
+  }
+
+  String writeEvent(Event event, @Nullable Map<String, Object> stateDeltaSnapshot) {
     try {
       if (event.id() == null) {
         throw new IllegalArgumentException();
       }
-      return events.write(event);
+      return events.write(event, stateDeltaSnapshot);
     } catch (JsonProcessingException | RuntimeException e) {
       throw new SessionException("Unable to encode session event.");
     }

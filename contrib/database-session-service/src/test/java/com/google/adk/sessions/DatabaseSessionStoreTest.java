@@ -21,6 +21,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.google.adk.events.Event;
+import com.google.adk.events.EventActions;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -28,6 +29,7 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -300,6 +302,24 @@ final class DatabaseSessionStoreTest {
     Session session = service.createSession("app", "user").blockingGet();
     assertThat(service.getSession(session.sessionKey(), null).blockingGet()).isNotNull();
     assertThat(probe.closed.get()).isEqualTo(2);
+  }
+
+  @Test
+  void appendSerializesSnapshottedStateDeltaInsteadOfLiveMap() {
+    create(key, Map.of());
+    ConcurrentHashMap<String, Object> liveMap = new ConcurrentHashMap<>();
+    liveMap.put("k", "mutated-after-snapshot");
+    Event event =
+        Event.builder()
+            .id("e1")
+            .timestamp(1000)
+            .actions(EventActions.builder().stateDelta(liveMap).build())
+            .build();
+    store.append(key, null, event, Map.of("k", "snapshot-value"), Instant.ofEpochMilli(1000), "");
+    Session restored = load(key);
+    assertThat(restored.state()).containsEntry("k", "snapshot-value");
+    assertThat(restored.immutableEvents().get(0).actions().stateDelta())
+        .containsEntry("k", "snapshot-value");
   }
 
   private Session create(SessionKey key, Map<String, Object> state) {

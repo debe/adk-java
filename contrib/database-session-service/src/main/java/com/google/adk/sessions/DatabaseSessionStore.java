@@ -312,7 +312,7 @@ final class DatabaseSessionStore {
       String invocationId) {
     // Encode before borrowing a connection: an event that cannot be written should not cost a
     // transaction, and no lock is held while JSON is produced.
-    String json = codec.writeEvent(event);
+    String json = codec.writeEvent(event, liveDelta);
     SessionDataCodec.ScopedState delta = codec.splitState(liveDelta);
     transaction(
         "append",
@@ -626,6 +626,9 @@ final class DatabaseSessionStore {
       bindShared(query, 1, key, user);
       try (ResultSet rows = query.executeQuery()) {
         if (!rows.next()) {
+          if (!sessionExists(connection, key)) {
+            throw new Rejected(Reason.MISSING);
+          }
           // createSession made this row and nothing in the service deletes it, so its absence
           // means the tables were changed from outside. Fail rather than quietly recreate it.
           throw new SQLException();

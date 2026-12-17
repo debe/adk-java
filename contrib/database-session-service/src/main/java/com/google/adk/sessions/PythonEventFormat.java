@@ -91,6 +91,8 @@ final class PythonEventFormat {
    */
   private static final String EVENT_ROOT = "com.google.adk.sessions.persistedEvent";
 
+  private static final String STATE_DELTA_SNAPSHOT = "com.google.adk.sessions.stateDeltaSnapshot";
+
   private final ObjectWriter writer;
   private final ObjectReader reader;
 
@@ -125,8 +127,21 @@ final class PythonEventFormat {
 
   /** Writes the event; see the class description. The event itself is not changed. */
   String write(Event event) throws JsonProcessingException {
+    return write(event, null);
+  }
+
+  /**
+   * Writes the event using {@code stateDeltaSnapshot} in place of the live map on {@code event}
+   * when non-null.
+   */
+  String write(Event event, @Nullable Map<String, Object> stateDeltaSnapshot)
+      throws JsonProcessingException {
     // The attribute tells the delta serializer which object is the event being stored.
-    return writer.withAttribute(EVENT_ROOT, event).writeValueAsString(event);
+    ObjectWriter configured = writer.withAttribute(EVENT_ROOT, event);
+    if (stateDeltaSnapshot != null) {
+      configured = configured.withAttribute(STATE_DELTA_SNAPSHOT, stateDeltaSnapshot);
+    }
+    return configured.writeValueAsString(event);
   }
 
   /** Reads an event written by {@link #write} or by ADK Python. */
@@ -214,11 +229,13 @@ final class PythonEventFormat {
       // The delta's own object is not open yet, so the current context is the EventActions
       // around it and the parent is whatever holds that. For the stored event's delta the
       // parent is the event itself, writing its "actions" field.
+      Object snapshot = provider.getAttribute(STATE_DELTA_SNAPSHOT);
+      Object source = snapshot != null ? snapshot : value;
       JsonStreamContext parent = generator.getOutputContext().getParent();
       if (parent == null
           || parent.getCurrentValue() != provider.getAttribute(EVENT_ROOT)
           || !"actions".equals(parent.getCurrentName())
-          || !(value instanceof Map<?, ?> delta)) {
+          || !(source instanceof Map<?, ?> delta)) {
         plain.writeValue(generator, value);
         return;
       }
