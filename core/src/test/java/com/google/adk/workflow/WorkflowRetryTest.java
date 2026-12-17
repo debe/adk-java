@@ -117,15 +117,22 @@ public final class WorkflowRetryTest {
 
   @Test
   public void aNodeThatKeepsFailing_failsTheTurnWithItsLastFailure() {
+    RetryConfig policy = instantRetry(3);
+    List<Boolean> retryDecisions = new CopyOnWriteArrayList<>();
     CountingNode doomed =
         new CountingNode(
             "doomed",
-            retrying(3),
-            (ctx, run) -> Flowable.error(new IllegalStateException("attempt " + run)));
+            NodeConfig.builder().retryConfig(policy).build(),
+            (ctx, run) -> {
+              Exception failure = new IllegalStateException("attempt " + run);
+              retryDecisions.add(policy.shouldRetry(failure, ctx.attemptCount()));
+              return Flowable.error(failure);
+            });
 
     FailedTurn turn = new WorkflowSession(workflow(new Edge(START, doomed))).failingTurn(go());
 
     assertThat(doomed.runs()).isEqualTo(3);
+    assertThat(retryDecisions).containsExactly(true, true, false).inOrder();
     assertThat(errorPaths(turn.events())).hasSize(3);
     assertThat(turn.error()).hasMessageThat().isEqualTo("attempt 3");
   }

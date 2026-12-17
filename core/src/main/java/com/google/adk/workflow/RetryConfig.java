@@ -98,10 +98,12 @@ public abstract class RetryConfig {
 
   /**
    * Returns whether a node that failed with {@code failure} on attempt {@code attempt}, counting
-   * from 1, has an attempt left and failed with a type this config retries.
+   * from 1, has an attempt left and failed with a type this config retries. Attempts below 1 are
+   * treated as 1, and {@link WorkflowConfigurationException} is never retried.
    */
-  boolean shouldRetry(Exception failure, int attempt) {
-    if (attempt >= maxAttempts() || failure instanceof WorkflowConfigurationException) {
+  public boolean shouldRetry(Exception failure, int attempt) {
+    if (Math.max(1, attempt) >= maxAttempts()
+        || failure instanceof WorkflowConfigurationException) {
       return false;
     }
     if (exceptions().isEmpty() && exceptionClasses().isEmpty()) {
@@ -115,19 +117,31 @@ public abstract class RetryConfig {
 
   /**
    * Returns how long to wait after the failed attempt {@code attempt}, counting from 1, before the
-   * next one, drawing the jitter from {@code random}.
+   * next one, drawing the jitter from {@code random}. Attempts below 1 are treated as 1.
    */
-  Duration delayFor(int attempt, Random random) {
+  public Duration delayFor(int attempt, Random random) {
     // TimeUnit.convert saturates instead of overflowing past about 292 years.
     double maxNanos = NANOSECONDS.convert(maxDelay());
+    double capped = cappedDelayNanos(attempt, maxNanos);
+    double spread = jitter() * (2.0 * random.nextDouble() - 1.0);
+    return Duration.ofNanos((long) Math.max(0.0, Math.min(capped * (1.0 + spread), maxNanos)));
+  }
+
+  /**
+   * Returns the delay after the failed attempt without drawing a random offset, still capped at
+   * {@code maxDelay / (1 + jitter)}. Attempts count from 1; attempts below 1 are treated as 1.
+   */
+  public Duration delayWithoutJitter(int attempt) {
+    return Duration.ofNanos((long) cappedDelayNanos(attempt, NANOSECONDS.convert(maxDelay())));
+  }
+
+  private double cappedDelayNanos(int attempt, double maxNanos) {
     // Clamped, as an infinite power times a zero initial delay would be NaN.
     double delay =
         NANOSECONDS.convert(initialDelay())
-            * Math.min(Math.pow(backoffFactor(), attempt - 1), Double.MAX_VALUE);
+            * Math.min(Math.pow(backoffFactor(), Math.max(1, attempt) - 1), Double.MAX_VALUE);
     // Capped before jittering, so jitter keeps spreading the delays near the cap.
-    double capped = Math.min(delay, maxNanos / (1.0 + jitter()));
-    double spread = jitter() * (2.0 * random.nextDouble() - 1.0);
-    return Duration.ofNanos((long) Math.max(0.0, Math.min(capped * (1.0 + spread), maxNanos)));
+    return Math.min(delay, maxNanos / (1.0 + jitter()));
   }
 
   /**

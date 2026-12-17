@@ -239,12 +239,29 @@ public final class RetryConfigTest {
   }
 
   @Test
+  public void shouldRetry_treatsAttemptsBelowOneAsTheFirst() {
+    Exception failure = new IllegalStateException();
+
+    assertThat(withMaxAttempts(1).shouldRetry(failure, 0)).isFalse();
+    assertThat(withMaxAttempts(2).shouldRetry(failure, Integer.MIN_VALUE)).isTrue();
+  }
+
+  @Test
   public void shouldRetry_matchesTheSimpleTypeNameWithoutSubclasses() {
     RetryConfig config =
         RetryConfig.builder().exceptions(ImmutableList.of("RuntimeException")).build();
 
     assertThat(config.shouldRetry(new RuntimeException(), /* attempt= */ 1)).isTrue();
     assertThat(config.shouldRetry(new IllegalStateException(), /* attempt= */ 1)).isFalse();
+  }
+
+  @Test
+  public void shouldRetry_matchesTheFullNameOfAnAnonymousException() {
+    Exception failure = new IllegalStateException() {};
+    RetryConfig config = RetryConfig.builder().exceptions(failure.getClass().getName()).build();
+
+    assertThat(config.shouldRetry(failure, 1)).isTrue();
+    assertThat(config.shouldRetry(new IllegalStateException(), 1)).isFalse();
   }
 
   @Test
@@ -315,6 +332,29 @@ public final class RetryConfigTest {
     assertThat(config.delayFor(/* attempt= */ 2, random)).isEqualTo(Duration.ofSeconds(2));
     assertThat(config.delayFor(/* attempt= */ 3, random)).isEqualTo(Duration.ofSeconds(4));
     assertThat(config.delayFor(/* attempt= */ 10, random)).isEqualTo(Duration.ofSeconds(60));
+  }
+
+  @Test
+  public void delayWithoutJitter_matchesTheMidpointOfTheJitteredDelay() {
+    RetryConfig config = RetryConfig.builder().maxDelay(Duration.ofSeconds(3)).jitter(0.5).build();
+    RetryConfig noJitter = config.toBuilder().jitter(0).build();
+    Random midpoint =
+        new Random(0) {
+          @Override
+          public double nextDouble() {
+            return 0.5;
+          }
+        };
+
+    assertThat(config.delayWithoutJitter(Integer.MIN_VALUE)).isEqualTo(Duration.ofSeconds(1));
+    assertThat(config.delayFor(0, midpoint)).isEqualTo(Duration.ofSeconds(1));
+    assertThat(config.delayWithoutJitter(1)).isEqualTo(Duration.ofSeconds(1));
+    assertThat(config.delayWithoutJitter(5)).isEqualTo(Duration.ofSeconds(2));
+    for (int attempt = 1; attempt <= 5; attempt++) {
+      assertThat(config.delayWithoutJitter(attempt)).isEqualTo(config.delayFor(attempt, midpoint));
+      assertThat(noJitter.delayWithoutJitter(attempt))
+          .isEqualTo(noJitter.delayFor(attempt, midpoint));
+    }
   }
 
   @Test
