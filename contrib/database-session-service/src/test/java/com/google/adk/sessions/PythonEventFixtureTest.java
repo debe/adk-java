@@ -223,7 +223,7 @@ final class PythonEventFixtureTest {
     Session session =
         service.getSession(new SessionKey("app", "user", "session"), null).blockingGet();
 
-    assertThat(session.events().stream().map(Event::id).toList())
+    assertThat(session.immutableEvents().stream().map(Event::id).toList())
         .containsExactlyElementsIn(STORED.keySet())
         .inOrder();
     service
@@ -235,7 +235,7 @@ final class PythonEventFixtureTest {
             service
                 .getSession(new SessionKey("app", "user", "session"), null)
                 .blockingGet()
-                .events()
+                .immutableEvents()
                 .get(STORED.size())
                 .id())
         .isEqualTo("from-java");

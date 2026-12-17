@@ -140,6 +140,41 @@ final class DatabaseDiagnosticsTest {
     verify(connection).close();
   }
 
+  @Test
+  void causeChainLogsOnlyClassNamesAndSqlCodesWithoutMessages() {
+    SQLException sql =
+        new SQLException(
+            "jdbc:postgresql://admin:s3cr3t@db/adk ERROR: (user_prompt='hello')", "23505", 1062);
+    RuntimeException wrapper = new RuntimeException("outer-secret", sql);
+    String chain = DatabaseDiagnostics.causeChain(wrapper);
+    assertThat(chain)
+        .isEqualTo(
+            "java.lang.RuntimeException -> java.sql.SQLException[sqlState=23505,vendorCode=1062]");
+    assertThat(chain).doesNotContain("s3cr3t");
+    assertThat(chain).doesNotContain("user_prompt");
+    assertThat(chain).doesNotContain("outer-secret");
+  }
+
+  @Test
+  void causeChainStopsAtCycles() {
+    RuntimeException first = new RuntimeException("a");
+    RuntimeException second = new RuntimeException("b", first);
+    first.initCause(second);
+    assertThat(DatabaseDiagnostics.causeChain(first))
+        .isEqualTo("java.lang.RuntimeException -> java.lang.RuntimeException");
+  }
+
+  @Test
+  void causeChainCapsDepthAndRedactsMalformedSqlState() {
+    Throwable current = new SQLException("secret", "bad-token", 7);
+    assertThat(DatabaseDiagnostics.causeChain(current))
+        .isEqualTo("java.sql.SQLException[sqlState=unavailable,vendorCode=7]");
+    for (int i = 0; i < 12; i++) {
+      current = new RuntimeException("layer-" + i, current);
+    }
+    assertThat(DatabaseDiagnostics.causeChain(current).split(" -> ")).hasLength(8);
+  }
+
   private static DatabaseSessionService service(DataSource source) {
     return DatabaseSessionService.builder(source).dialect(Dialect.SQLITE).build();
   }

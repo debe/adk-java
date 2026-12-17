@@ -204,9 +204,12 @@ final class SessionJsonConverter {
     return rawEvent;
   }
 
-  /** Maps {@code customMetadata} entries to the key-value object Python ADK stores. */
-  private static Map<String, Object> customMetadataToJson(List<CustomMetadata> entries) {
-    Map<String, Object> json = new LinkedHashMap<>();
+  /**
+   * Maps {@code customMetadata} entries to the key-value object Python ADK stores. Package-private
+   * for reuse by {@code contrib/database-session-service} (Maven-only; not compiled by Blaze).
+   */
+  static Map<String, @Nullable Object> customMetadataToJson(List<CustomMetadata> entries) {
+    Map<String, @Nullable Object> json = new LinkedHashMap<>();
     for (CustomMetadata entry : entries) {
       entry.key().ifPresent(key -> json.put(key, customMetadataValue(entry)));
     }
@@ -639,8 +642,12 @@ final class SessionJsonConverter {
     }
   }
 
-  /** A {@code byte[]} deserializer for standard base64 and the URL-safe base64 of Python ADK. */
-  private static final class LenientBase64Deserializer extends StdDeserializer<byte[]> {
+  /**
+   * A {@code byte[]} deserializer for standard base64 and the URL-safe base64 of Python ADK.
+   * Package-private for reuse by {@code contrib/database-session-service} (Maven-only; not compiled
+   * by Blaze).
+   */
+  static final class LenientBase64Deserializer extends StdDeserializer<byte[]> {
     LenientBase64Deserializer() {
       super(byte[].class);
     }
