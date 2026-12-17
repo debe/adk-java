@@ -17,6 +17,7 @@ package com.google.adk.sessions;
 
 import com.google.adk.events.Event;
 import com.google.adk.platform.UuidProvider;
+import com.google.common.collect.MapMaker;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Maybe;
@@ -42,7 +43,7 @@ import org.jspecify.annotations.Nullable;
  *
  * <pre>{@code
  * DatabaseSessionService sessions = new DatabaseSessionService(dataSource);
- * sessions.migrate().blockingAwait(); // once, before workers start
+ * sessions.migrate().blockingAwait(); // idempotent; safe to call concurrently
  *
  * Runner runner =
  *     Runner.builder().appName("my-app").agent(agent).sessionService(sessions).build();
@@ -81,6 +82,8 @@ public final class DatabaseSessionService implements BaseSessionService {
   private static final int DEFAULT_STATEMENT_TIMEOUT_SECONDS = 15;
   // SQLite takes its busy timeout in milliseconds as an int.
   private static final int MAX_STATEMENT_TIMEOUT_SECONDS = Integer.MAX_VALUE / 1000;
+  private static final ConcurrentMap<Session, Optional<String>> persistedTails =
+      new MapMaker().weakKeys().makeMap();
 
   private final DataSource dataSource;
   private final InstantSource instantSource;
@@ -121,8 +124,9 @@ public final class DatabaseSessionService implements BaseSessionService {
   }
 
   /**
-   * Migrates only this module's schema when subscribed. Run once before starting concurrent
-   * workers. Does not run application migrations or take ownership of the data source.
+   * Migrates only this module's schema when subscribed. Safe to call concurrently across instances;
+   * one creates the tables and the others observe them already applied. Does not run application
+   * migrations or take ownership of the data source.
    *
    * <p>The migration creates the five session tables and its own history table, {@code
    * adk_schema_history}, in the schema the data source connects to. Repeating it on an up-to-date
@@ -242,6 +246,7 @@ public final class DatabaseSessionService implements BaseSessionService {
       }
       now = DatabaseTime.forStorage(now);
       Session created = store().create(key, state == null ? Map.of() : state, now);
+      persistedTails.put(created, Optional.empty());
       created.state().putAll(temporary);
       return created;
     });
@@ -272,7 +277,12 @@ public final class DatabaseSessionService implements BaseSessionService {
       if (config == null) {
         throw new SessionException("Session configuration cannot be null.");
       }
-      return store().get(key, config.orElseGet(() -> GetSessionConfig.builder().build()));
+      Session session =
+          store().get(key, config.orElseGet(() -> GetSessionConfig.builder().build()));
+      if (session != null) {
+        persistedTails.put(session, Optional.ofNullable(lastEventId(session)));
+      }
+      return session;
     });
   }
 
@@ -379,7 +389,9 @@ public final class DatabaseSessionService implements BaseSessionService {
       // Copy the delta once. What is stored and what is then applied to the session must be
       // the same entries, even if the caller's map changes in the meantime.
       Map<String, Object> delta = snapshotDelta(event);
-      store().append(key, lastEventId(session), event, delta, timestamp, invocationId);
+      Optional<String> tracked = persistedTails.get(session);
+      String expectedTailId = tracked != null ? tracked.orElse(null) : lastEventId(session);
+      store().append(key, expectedTailId, event, delta, timestamp, invocationId);
       // Reached only after a confirmed commit.
       // temp: values are never stored, but as in InMemorySessionService they reach the
       // supplied session, where later steps of the same invocation read them.
@@ -392,14 +404,14 @@ public final class DatabaseSessionService implements BaseSessionService {
       });
       session.lastUpdateTime(timestamp);
       session.addEvent(event);
+      persistedTails.put(session, Optional.of(event.id()));
       return event;
     });
   }
 
   /**
-   * Returns the ID of the last event the caller's session holds, or {@code null} if it holds none.
-   * The store compares it with the last stored event to tell a current copy from a stale one; no
-   * extra field on {@link Session} is needed for that.
+   * Returns the ID of the last event the caller's session holds, or {@code null} if empty. Used to
+   * seed {@link #persistedTails} on load and as a fallback for detached session copies.
    */
   @SuppressWarnings("deprecation") // Use Session's list monitor without copying the whole history.
   private static @Nullable String lastEventId(Session session) {
@@ -555,9 +567,10 @@ public final class DatabaseSessionService implements BaseSessionService {
     /**
      * Enables schema migration before the first database operation; disabled by default.
      *
-     * <p>The builder and constructor remain side-effect free even when this is enabled. Arrange for
-     * one migration owner before starting workers. This flag does not coordinate bootstrap across
-     * services or processes, particularly with SQLite or non-transactional DDL.
+     * <p>The builder and constructor remain side-effect free even when this is enabled. Concurrent
+     * instances coordinate through Flyway's lock (and retry SQLite busy conflicts); on MySQL and
+     * MariaDB, a migration interrupted mid-script leaves partial tables behind that must be dropped
+     * before retrying.
      *
      * <p>Leave it off when the schema is created by {@link DatabaseSessionService#migrate()} at
      * deployment time, or by running the module's SQL yourself.
