@@ -16,21 +16,24 @@
 package com.google.adk.sessions;
 
 import com.google.adk.sessions.DatabaseSessionService.Dialect;
+import com.google.common.annotations.VisibleForTesting;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
+import java.util.StringJoiner;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Reports stable diagnostic fields without passing a driver exception to a caller. The driver's own
- * exception, whose message can quote SQL or data, is logged only at DEBUG, which an operator turns
- * on deliberately.
+ * Reports stable diagnostic fields without passing a driver exception to a caller or logging driver
+ * messages, SQL, payloads, or credentials at any level.
  *
- * <p>A database failure therefore reaches two audiences in two forms. The caller gets a {@link
- * SessionException} with a message from this module and no cause. The operator gets one WARN line
- * with the operation, the phase it failed in, the dialect, the exception's class, its SQLSTATE and
- * its vendor code, which is what is needed to look the failure up.
+ * <p>Callers get a {@link SessionException} with a fixed message and no cause. Operators get a WARN
+ * line with the operation, phase, dialect, exception class, SQLSTATE, and vendor code, plus the
+ * bounded cause-chain summary (class names and SQL codes only) at DEBUG.
  */
 final class DatabaseDiagnostics {
   private static final Logger logger = LoggerFactory.getLogger(DatabaseDiagnostics.class);
@@ -89,8 +92,7 @@ final class DatabaseDiagnostics {
   }
 
   /**
-   * Logs a failure: its coded fields at WARN, and the exception itself with its stack trace at
-   * DEBUG.
+   * Logs coded fields at WARN and the bounded cause-chain structure (without messages) at DEBUG.
    *
    * @param dialect {@code null} while the dialect is still being detected
    */
@@ -106,8 +108,38 @@ final class DatabaseDiagnostics {
         code.state(),
         code.vendorCode());
     if (logger.isDebugEnabled()) {
-      logger.debug("ADK JDBC failure detail: operation={} phase={}", operation, phase, failure);
+      logger.debug(
+          "ADK JDBC failure detail: operation={} phase={} dialect={} causes={}",
+          operation,
+          phase,
+          dialect,
+          causeChain(failure));
     }
+  }
+
+  /** Formats up to 8 causes as class names and SQL codes, never reading exception messages. */
+  @VisibleForTesting
+  static String causeChain(Throwable failure) {
+    StringJoiner joiner = new StringJoiner(" -> ");
+    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    Throwable cause = failure;
+    for (int depth = 0; cause != null && depth < 8 && seen.add(cause); depth++) {
+      String name = cause.getClass().getName();
+      if (cause instanceof SQLException sql) {
+        String state = sql.getSQLState();
+        joiner.add(
+            name
+                + "[sqlState="
+                + (isSqlState(state) ? state : "unavailable")
+                + ",vendorCode="
+                + sql.getErrorCode()
+                + "]");
+      } else {
+        joiner.add(name);
+      }
+      cause = cause.getCause();
+    }
+    return joiner.toString();
   }
 
   /**
