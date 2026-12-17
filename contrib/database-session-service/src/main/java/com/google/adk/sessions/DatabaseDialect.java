@@ -19,6 +19,7 @@ import com.google.adk.sessions.DatabaseDiagnostics.Phase;
 import com.google.adk.sessions.DatabaseSessionService.Dialect;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.util.Locale;
@@ -32,7 +33,48 @@ import javax.sql.DataSource;
  * com/google/adk/sessions/migration}.
  */
 final class DatabaseDialect {
+  /** Value of {@code schema_version}: the layout version, shared with the Python v1 schema. */
+  static final String SCHEMA_VERSION = "1";
+
+  /**
+   * Value of {@code adk_java_storage_format}: identifies schemas created by this module. A Python
+   * v1 schema shares {@link #SCHEMA_VERSION} but lacks this marker and is refused.
+   */
+  static final String STORAGE_FORMAT = "python-v1";
+
   private DatabaseDialect() {}
+
+  /** Returns whether {@code dialect} is MySQL or MariaDB. */
+  static boolean isMySqlFamily(Dialect dialect) {
+    return dialect == Dialect.MYSQL || dialect == Dialect.MARIADB;
+  }
+
+  /**
+   * Requires both identifying rows of {@code adk_internal_metadata} to match this module's version
+   * and storage format.
+   *
+   * @param metadata key and value columns returned by {@link #metadataQuery}
+   * @throws DatabaseDiagnostics.Configuration if the marker or version is missing or unsupported
+   */
+  static void requireMetadata(ResultSet metadata) throws SQLException {
+    String format = null;
+    String version = null;
+    while (metadata.next()) {
+      switch (metadata.getString(1)) {
+        case "adk_java_storage_format" -> format = metadata.getString(2);
+        case "schema_version" -> version = metadata.getString(2);
+        default -> {}
+      }
+    }
+    if (!STORAGE_FORMAT.equals(format)) {
+      throw new DatabaseDiagnostics.Configuration(
+          "The database session schema was not created by ADK Java.");
+    }
+    if (!SCHEMA_VERSION.equals(version)) {
+      throw new DatabaseDiagnostics.Configuration(
+          "The ADK database schema version is missing or unsupported.");
+    }
+  }
 
   /**
    * The statement that reads the two rows identifying the schema: the layout version, which the
@@ -40,7 +82,7 @@ final class DatabaseDialect {
    * {@code key} is a reserved word in MySQL and MariaDB and has to be quoted there.
    */
   static String metadataQuery(Dialect dialect) {
-    String key = dialect == Dialect.MYSQL || dialect == Dialect.MARIADB ? "`key`" : "key";
+    String key = isMySqlFamily(dialect) ? "`key`" : "key";
     return "SELECT "
         + key
         + ",value FROM adk_internal_metadata WHERE "
@@ -88,7 +130,7 @@ final class DatabaseDialect {
     String columns = user ? "app_name,user_id,state,update_time" : "app_name,state,update_time";
     String values = (user ? "?,?,?," : "?,?,") + utcNow(dialect);
     String conflict =
-        dialect == Dialect.MYSQL || dialect == Dialect.MARIADB
+        isMySqlFamily(dialect)
             ? " ON DUPLICATE KEY UPDATE app_name=app_name"
             : " ON CONFLICT DO NOTHING";
     return "INSERT INTO " + table + " (" + columns + ") VALUES (" + values + ")" + conflict;

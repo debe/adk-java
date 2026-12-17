@@ -10,21 +10,24 @@ as its relational layout. SQL Server and Spanner are outside this first version.
 
 Keep this module and ADK core on the same version. Java 17 or later.
 
-<!-- x-release-please-start-version -->
+<!-- x-release-please-released-start-version -->
 
 ```xml
 <dependency>
   <groupId>com.google.adk</groupId>
   <artifactId>google-adk-database-session-service</artifactId>
-  <version>1.16.1-SNAPSHOT</version>
+  <version>2.0.0</version>
 </dependency>
 ```
 
 ```gradle
-implementation 'com.google.adk:google-adk-database-session-service:1.16.1-SNAPSHOT'
+implementation 'com.google.adk:google-adk-database-session-service:2.0.0'
 ```
 
-<!-- x-release-please-end -->
+<!-- x-release-please-released-end -->
+
+> Note: This module was added after `2.0.0` and will be published starting with
+> the next release.
 
 Add the driver for your database. To let the module create the tables with
 `migrate()` (step 3), also add `org.flywaydb:flyway-core` and, except for
@@ -92,14 +95,16 @@ sessions.migrate().blockingAwait();
 
 `migrate()` can be repeated; on an up-to-date schema it changes nothing.
 Instances may call it at the same time: one of them creates the tables, the
-others find them created. A first migration that stopped before its tables
-were created, or on PostgreSQL and SQLite before it committed, can be repeated
-as well. On MySQL and MariaDB, whose DDL is not transactional, a migration that
-stopped after creating some of its tables leaves them behind; they are refused
-and have to be dropped first. A service built with `.autoMigrate(true)` runs
-it before its first operation instead. Migrations use only the ADK migration
-locations and `adk_schema_history`; they neither scan application migrations
-nor adopt foreign or partial tables.
+others find them created. A first migration that stopped before its tables were
+created, or on PostgreSQL and SQLite before it committed, can be repeated as
+well. On MySQL and MariaDB, whose DDL is not transactional, a migration that
+stopped after creating some of its tables leaves them behind along with a failed
+entry in `adk_schema_history`; drop the partial session tables (and optionally
+`adk_schema_history`), then call `migrate()` again (it repairs a failed version
+1 entry automatically when no session tables remain). A service built with
+`.autoMigrate(true)` runs it before its first operation instead. Migrations use
+only the ADK migration locations and `adk_schema_history`; they neither scan
+application migrations nor adopt foreign or partial tables.
 
 Or run the schema script yourself, as the owner. There is one per database, in
 this repository under
@@ -216,16 +221,19 @@ class SessionServiceConfiguration {
 | Delete / list events | A missing session throws `SessionNotFoundException` per the Java interface Javadocs. Deleting a session cascades its events but preserves shared state. |
 | State | App/user state is shared, local state is per session, and `temp:` is never persisted (including event deltas). A committed append applies only its delta to the supplied session; as in InMemory that includes its `temp:` keys, so later steps of the same invocation can read them, and they are gone on reload. Other sessions' shared changes are visible on reload. |
 
-**Append needs the current tail.** The transaction compares the ID of the last
-event in the supplied session with the last stored one, or requires both
-histories to be empty. A session loaded with `numRecentEvents` or
-`afterTimestamp` in its `GetSessionConfig` may lack the stored tail, so load it
-again without a filter before passing it to `appendEvent`; the `Runner` always
-loads the full history. Of two appends that start from the same history,
-through one `Session` object or two copies, the one that commits second is
-rejected and has to reload. Do not reuse a session object after the session was
-deleted and created again: an empty history, or a reused event ID, cannot tell
-the old session from the new one.
+**Append needs the current tail.** For each `Session` returned by
+`createSession`, `getSession`, or updated by `appendEvent`, the service tracks
+the last persisted event ID (and falls back to the session's last event ID for
+detached copies), so unpersisted in-memory events such as workflow node inputs
+do not make a session appear stale. The transaction compares that ID with the
+last stored one, or requires both to be empty. A session loaded with
+`numRecentEvents` or `afterTimestamp` in its `GetSessionConfig` may lack the
+stored tail, so load it again without a filter before passing it to
+`appendEvent`. Of two appends that start from the same history, through one
+`Session` object or two copies, the one that commits second is rejected and has
+to reload. Do not reuse a session object after the session was deleted and
+created again: an empty history, or a reused event ID, cannot tell the old
+session from the new one.
 
 Only after commit and connection cleanup succeed does the service update the
 supplied session. Do not mutate the submitted event/delta while it is being
@@ -234,12 +242,12 @@ reload before retrying. Errors distinguish these outcomes without exposing raw
 driver messages, credentials, or payloads.
 
 When the database itself gives up on a transaction because of a concurrent one
-(a deadlock victim, a serialization failure, or a lock wait that timed out),
-the error says that nothing was written and the same call can simply be
-repeated. Every failure is logged at WARN with its operation, phase, SQLSTATE
-and vendor code. The driver's own exception, whose message may quote SQL or
-data, is logged only at DEBUG for
-`com.google.adk.sessions.DatabaseDiagnostics`.
+(a deadlock victim, a serialization failure, or a lock wait that timed out), the
+error says that nothing was written and the same call can simply be repeated.
+Every failure is logged at WARN with its operation, phase, SQLSTATE and vendor
+code. At DEBUG for `com.google.adk.sessions.DatabaseDiagnostics`, the service
+adds the bounded cause chain's class names, SQLSTATEs, and vendor codes without
+logging exception messages, SQL, payloads, or credentials.
 
 ## Storage
 

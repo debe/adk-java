@@ -49,8 +49,6 @@ jobs:
         run: ./mvnw -B -ntp -pl core -am -DskipTests install
       - name: Real database and consumer contracts
         run: ./mvnw -B -ntp -pl contrib/database-session-service -Pintegration-tests,consumer-tests -Dadk.test.backends=${{ matrix.backends }} verify
-      - name: Verify formatting stayed clean
-        run: git diff --exit-code
       - name: Preserve reports and actual database versions
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

@@ -16,6 +16,8 @@
 package com.google.adk.sessions;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -49,40 +51,20 @@ import com.google.genai.types.StringList;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Event JSON in the form ADK Python stores in {@code events.event_data}: what {@code
- * Event.model_dump(exclude_none=True, mode="json")} produces there, and what it reads back.
- *
- * <ul>
- *   <li>Fields of ADK and GenAI types are in snake_case, as Python names them: {@code
- *       invocation_id}, {@code function_call}, {@code state_delta}. Jackson derives the names from
- *       the Java properties; none is spelled out here.
- *   <li>A field without a value is left out, as with {@code exclude_none}. A {@code null} inside a
- *       map is kept.
- *   <li>Untyped data, which Java declares as {@code Object} or as a map, list or optional of it, is
- *       written as ADK's own mapper writes it. The keys inside function call arguments, function
- *       responses, state values and agent state stay as the application wrote them.
- *   <li>The event's {@code timestamp} and a compaction's {@code start_timestamp} and {@code
- *       end_timestamp} are seconds since the epoch, as a decimal number; Java holds milliseconds.
- *   <li>{@code custom_metadata} is a key-value object, as in Python; Java holds a list of entries.
- *   <li>Binary data is URL-safe base64, as Pydantic writes it; both alphabets are read.
- * </ul>
- *
- * <p>The conversions of time, custom metadata and base64 follow core's {@code
- * SessionJsonConverter}, which applies them to the raw event it sends to the Vertex AI session
- * service, there with camelCase names. Fields that only one side knows are kept when written and
- * ignored when read.
- *
- * <p>Instances are immutable and safe to share between threads.
+ * Serializes and deserializes {@link Event} JSON in ADK Python's {@code events.event_data} shape
+ * ({@code snake_case}, {@code exclude_none}, epoch-second timestamps, protobuf duration strings,
+ * map-form {@code custom_metadata}, and URL-safe base64). Untyped values are serialized with ADK's
+ * plain mapper so application keys stay unchanged. Instances are immutable and thread-safe.
  */
 final class PythonEventFormat {
   /**
@@ -90,6 +72,8 @@ final class PythonEventFormat {
    * compares it with the object it is nested in, to act on that event's own delta only.
    */
   private static final String EVENT_ROOT = "com.google.adk.sessions.persistedEvent";
+
+  private static final String STATE_DELTA_SNAPSHOT = "com.google.adk.sessions.stateDeltaSnapshot";
 
   private final ObjectWriter writer;
   private final ObjectReader reader;
@@ -108,6 +92,7 @@ final class PythonEventFormat {
     events.setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
     events.setDefaultPropertyInclusion(
         JsonInclude.Value.construct(JsonInclude.Include.NON_NULL, JsonInclude.Include.ALWAYS));
+    events.configOverride(Duration.class).setSetterInfo(JsonSetter.Value.forValueNulls(Nulls.SKIP));
     events.addMixIn(Event.class, EventSeconds.class);
     events.addMixIn(Event.Builder.class, EventBuilderSeconds.class);
     events.addMixIn(EventCompaction.class, CompactionSeconds.class);
@@ -115,7 +100,9 @@ final class PythonEventFormat {
     events.registerModule(
         new SimpleModule("adk-python-event")
             .addSerializer(byte[].class, new UrlSafeBase64Serializer())
-            .addDeserializer(byte[].class, new LenientBase64Deserializer())
+            .addDeserializer(byte[].class, new SessionJsonConverter.LenientBase64Deserializer())
+            .addSerializer(Duration.class, new ProtobufDurationSerializer())
+            .addDeserializer(Duration.class, new ProtobufDurationDeserializer())
             .setSerializerModifier(new DataAsWritten(plain)));
     writer = events.writer();
     // Text after the document, such as a second object, means the column does not hold what was
@@ -125,8 +112,21 @@ final class PythonEventFormat {
 
   /** Writes the event; see the class description. The event itself is not changed. */
   String write(Event event) throws JsonProcessingException {
+    return write(event, null);
+  }
+
+  /**
+   * Writes the event using {@code stateDeltaSnapshot} in place of the live map on {@code event}
+   * when non-null.
+   */
+  String write(Event event, @Nullable Map<String, Object> stateDeltaSnapshot)
+      throws JsonProcessingException {
     // The attribute tells the delta serializer which object is the event being stored.
-    return writer.withAttribute(EVENT_ROOT, event).writeValueAsString(event);
+    ObjectWriter configured = writer.withAttribute(EVENT_ROOT, event);
+    if (stateDeltaSnapshot != null) {
+      configured = configured.withAttribute(STATE_DELTA_SNAPSHOT, stateDeltaSnapshot);
+    }
+    return configured.writeValueAsString(event);
   }
 
   /** Reads an event written by {@link #write} or by ADK Python. */
@@ -214,11 +214,13 @@ final class PythonEventFormat {
       // The delta's own object is not open yet, so the current context is the EventActions
       // around it and the parent is whatever holds that. For the stored event's delta the
       // parent is the event itself, writing its "actions" field.
+      Object snapshot = provider.getAttribute(STATE_DELTA_SNAPSHOT);
+      Object source = snapshot != null ? snapshot : value;
       JsonStreamContext parent = generator.getOutputContext().getParent();
       if (parent == null
           || parent.getCurrentValue() != provider.getAttribute(EVENT_ROOT)
           || !"actions".equals(parent.getCurrentName())
-          || !(value instanceof Map<?, ?> delta)) {
+          || !(source instanceof Map<?, ?> delta)) {
         plain.writeValue(generator, value);
         return;
       }
@@ -339,20 +341,7 @@ final class PythonEventFormat {
     public void serialize(
         List<CustomMetadata> entries, JsonGenerator generator, SerializerProvider provider)
         throws IOException {
-      Map<String, @Nullable Object> json = new LinkedHashMap<>();
-      for (CustomMetadata entry : entries) {
-        entry
-            .key()
-            .ifPresent(key ->
-                json.put(
-                    key,
-                    entry
-                        .stringValue()
-                        .<Object>map(value -> value)
-                        .or(entry::numericValue)
-                        .or(() -> entry.stringListValue().flatMap(StringList::values))
-                        .orElse(null)));
-      }
+      Map<String, @Nullable Object> json = SessionJsonConverter.customMetadataToJson(entries);
       generator.writeStartObject();
       for (Map.Entry<String, @Nullable Object> entry : json.entrySet()) {
         generator.writeFieldName(entry.getKey());
@@ -381,8 +370,7 @@ final class PythonEventFormat {
         return context.reportInputMismatch(this, "custom_metadata must be an object");
       }
       List<CustomMetadata> entries = new ArrayList<>();
-      for (Iterator<Map.Entry<String, JsonNode>> fields = json.fields(); fields.hasNext(); ) {
-        Map.Entry<String, JsonNode> field = fields.next();
+      for (Map.Entry<String, JsonNode> field : json.properties()) {
         CustomMetadata.Builder entry = CustomMetadata.builder().key(field.getKey());
         JsonNode value = field.getValue();
         if (value.isTextual()) {
@@ -415,25 +403,66 @@ final class PythonEventFormat {
     }
   }
 
-  /** Reads binary data in either base64 alphabet. */
-  private static final class LenientBase64Deserializer extends StdDeserializer<byte[]> {
-    LenientBase64Deserializer() {
-      super(byte[].class);
+  /**
+   * Writes {@link Duration} in protobuf JSON format (e.g. {@code "10s"}, {@code "25.5s"}). Copied
+   * from {@code google-genai} instead of delegating because its deserializer echoes input values in
+   * exception messages, and its classes are package-private.
+   */
+  private static final class ProtobufDurationSerializer extends StdSerializer<Duration> {
+    ProtobufDurationSerializer() {
+      super(Duration.class);
     }
 
     @Override
-    public byte[] deserialize(JsonParser parser, DeserializationContext context)
+    public void serialize(Duration value, JsonGenerator generator, SerializerProvider provider)
         throws IOException {
+      BigDecimal seconds =
+          BigDecimal.valueOf(value.getSeconds()).add(BigDecimal.valueOf(value.getNano(), 9));
+      generator.writeString(seconds.stripTrailingZeros().toPlainString() + "s");
+    }
+  }
+
+  /** Reads {@link Duration} from protobuf JSON strings (e.g. {@code "10s"}) or numeric seconds. */
+  private static final class ProtobufDurationDeserializer extends StdDeserializer<Duration> {
+    private static final Pattern DURATION_PATTERN = Pattern.compile("-?\\d+(\\.\\d{1,9})?s");
+    private static final BigDecimal MIN_SECONDS = BigDecimal.valueOf(Long.MIN_VALUE);
+    private static final BigDecimal MAX_SECONDS =
+        BigDecimal.valueOf(Long.MAX_VALUE).add(BigDecimal.valueOf(999_999_999, 9));
+
+    ProtobufDurationDeserializer() {
+      super(Duration.class);
+    }
+
+    @Override
+    public @Nullable Duration deserialize(JsonParser parser, DeserializationContext context)
+        throws IOException {
+      if (parser.currentToken().isNumeric()) {
+        return fromSeconds(parser.getDecimalValue(), parser);
+      }
       String text = parser.getValueAsString();
-      if (text == null) {
-        return (byte[]) context.handleUnexpectedToken(byte[].class, parser);
+      if (text == null || text.isEmpty()) {
+        return null;
       }
-      try {
-        return Base64.getDecoder().decode(text.replace('-', '+').replace('_', '/'));
-      } catch (IllegalArgumentException e) {
-        // Leaves the value out of the message: it is event content.
-        throw JsonMappingException.from(parser, "Invalid base64 value", e);
+      if (!DURATION_PATTERN.matcher(text).matches()) {
+        // Leave the value out of the message: it is event content.
+        throw JsonMappingException.from(parser, "Invalid duration value");
       }
+      return fromSeconds(new BigDecimal(text.substring(0, text.length() - 1)), parser);
+    }
+
+    private static Duration fromSeconds(BigDecimal seconds, JsonParser parser)
+        throws JsonMappingException {
+      if (seconds.compareTo(MIN_SECONDS) < 0 || seconds.compareTo(MAX_SECONDS) > 0) {
+        throw JsonMappingException.from(parser, "Duration value is out of range");
+      }
+      long wholeSeconds = seconds.setScale(0, RoundingMode.DOWN).longValue();
+      int nanos =
+          seconds
+              .subtract(BigDecimal.valueOf(wholeSeconds))
+              .movePointRight(9)
+              .setScale(0, RoundingMode.HALF_UP)
+              .intValue();
+      return Duration.ofSeconds(wholeSeconds, nanos);
     }
   }
 }

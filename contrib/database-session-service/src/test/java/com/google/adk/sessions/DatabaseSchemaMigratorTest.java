@@ -27,6 +27,7 @@ import java.sql.Statement;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -62,28 +63,30 @@ final class DatabaseSchemaMigratorTest {
             "adk_internal_metadata",
             "adk_schema_history");
     assertThat(scalar(source, "SELECT value FROM adk_internal_metadata WHERE key='schema_version'"))
-        .isEqualTo(DatabaseSchemaMigrator.SCHEMA_VERSION);
+        .isEqualTo(DatabaseDialect.SCHEMA_VERSION);
     assertThat(
             scalar(
                 source,
                 "SELECT value FROM adk_internal_metadata WHERE key='adk_java_storage_format'"))
-        .isEqualTo(DatabaseSchemaMigrator.STORAGE_FORMAT);
+        .isEqualTo(DatabaseDialect.STORAGE_FORMAT);
     assertThat(scalar(source, "SELECT COUNT(*) FROM adk_schema_history WHERE success=1"))
         .isEqualTo("1");
   }
 
   @Test
-  void optInInitializationMigratesButDefaultInitializationDoesNot() throws Exception {
+  void optInInitializationMigratesOnFirstPublicOperationButDefaultDoesNot() throws Exception {
     SQLiteDataSource defaultSource = source(directory.resolve("default.db"));
     DatabaseSessionService defaultService = new DatabaseSessionService(defaultSource);
-    defaultService.initialize();
+    assertThrows(
+        SessionException.class, () -> defaultService.listSessions("app", "user").blockingGet());
     assertThat(tables(defaultSource)).isEmpty();
 
     SQLiteDataSource optedIn = source(directory.resolve("opted-in.db"));
     DatabaseSessionService service =
         DatabaseSessionService.builder(optedIn).autoMigrate(true).build();
-    service.initialize();
-    service.initialize();
+    assertThat(service.listSessions("app", "user").blockingGet().sessionIds()).isEmpty();
+    Session created = service.createSession("app", "user").blockingGet();
+    assertThat(created.id()).isNotEmpty();
     assertThat(scalar(optedIn, "SELECT COUNT(*) FROM adk_schema_history")).isEqualTo("1");
   }
 
@@ -249,7 +252,27 @@ final class DatabaseSchemaMigratorTest {
         .isEqualTo("0");
   }
 
-  // @Test TODO(rekawek) FIXME Concurrent migrate() on SQLite fails with SQLITE_BUSY
+  @Test
+  void failedInitialMigrationRowIsRepairedOncePartialTablesAreDropped() throws Exception {
+    SQLiteDataSource source = migrated();
+    for (String table :
+        List.of("events", "sessions", "app_states", "user_states", "adk_internal_metadata")) {
+      execute(source, "DROP TABLE " + table);
+    }
+    execute(source, "UPDATE adk_schema_history SET success=0 WHERE version='1'");
+
+    new DatabaseSessionService(source).migrate().blockingAwait();
+
+    assertThat(tables(source))
+        .containsAtLeast(
+            "adk_internal_metadata", "sessions", "events", "app_states", "user_states");
+    assertThat(
+            scalar(
+                source, "SELECT COUNT(*) FROM adk_schema_history WHERE version='1' AND success=1"))
+        .isEqualTo("1");
+  }
+
+  @Test
   void instancesThatMigrateAtTheSameTimeBothSucceed() throws Exception {
     for (int round = 0; round < 5; round++) {
       SQLiteDataSource source = source(directory.resolve("concurrent-" + round + ".db"));
@@ -359,8 +382,7 @@ final class DatabaseSchemaMigratorTest {
   @Test
   void namedSharedMemoryWorksWithAnApplicationOwnedKeeperConnection() throws Exception {
     SQLiteDataSource source = new SQLiteDataSource();
-    source.setUrl(
-        "jdbc:sqlite:file:adk-" + java.util.UUID.randomUUID() + "?mode=memory&cache=shared");
+    source.setUrl("jdbc:sqlite:file:adk-" + UUID.randomUUID() + "?mode=memory&cache=shared");
     try (Connection keeper = source.getConnection()) {
       DatabaseSessionService service = new DatabaseSessionService(source);
       service.migrate().blockingAwait();

@@ -17,6 +17,8 @@ package com.google.adk.sessions;
 
 import com.google.adk.events.Event;
 import com.google.adk.platform.UuidProvider;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.MapMaker;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Maybe;
@@ -34,35 +36,10 @@ import javax.sql.DataSource;
 import org.jspecify.annotations.Nullable;
 
 /**
- * JDBC session persistence for SQLite, PostgreSQL, MySQL and MariaDB using an application-owned
- * {@link DataSource}.
- *
- * <p>Construction never borrows a connection, runs migrations, or creates a connection pool. The
- * application remains responsible for the lifetime of its data source and its providers.
- *
- * <pre>{@code
- * DatabaseSessionService sessions = new DatabaseSessionService(dataSource);
- * sessions.migrate().blockingAwait(); // once, before workers start
- *
- * Runner runner =
- *     Runner.builder().appName("my-app").agent(agent).sessionService(sessions).build();
- * }</pre>
- *
- * <p><b>Execution.</b> Every operation is cold: nothing happens until the returned {@code Single},
- * {@code Maybe} or {@code Completable} is subscribed, and each subscription runs the operation
- * again. The JDBC calls block the subscribing thread; move them with {@code subscribeOn} if that
- * thread must not block.
- *
- * <p><b>State.</b> Keys with the {@link State#APP_PREFIX} and {@link State#USER_PREFIX} prefixes
- * are shared by all sessions of the app, or of the app and user; other keys belong to one session.
- * Keys with {@link State#TEMP_PREFIX} are never stored.
- *
- * <p><b>Errors.</b> Operations fail only with {@link SessionException} or {@link
- * SessionNotFoundException}. Their messages are written by this module: they never quote a driver
- * message, an identifier, or a payload, and they carry no cause. What the driver reported is in the
- * log.
- *
- * <p>Instances are safe to share between threads. One instance per data source is enough.
+ * JDBC session persistence for SQLite, PostgreSQL, MySQL, and MariaDB over an application-owned
+ * {@link DataSource}. Construction performs no I/O; operations return cold RxJava streams that
+ * block the subscribing thread and fail only with {@link SessionException} or {@link
+ * SessionNotFoundException}. Instances are thread-safe.
  */
 public final class DatabaseSessionService implements BaseSessionService {
 
@@ -81,6 +58,8 @@ public final class DatabaseSessionService implements BaseSessionService {
   private static final int DEFAULT_STATEMENT_TIMEOUT_SECONDS = 15;
   // SQLite takes its busy timeout in milliseconds as an int.
   private static final int MAX_STATEMENT_TIMEOUT_SECONDS = Integer.MAX_VALUE / 1000;
+  private static final ConcurrentMap<Session, Optional<String>> persistedTails =
+      new MapMaker().weakKeys().makeMap();
 
   private final DataSource dataSource;
   private final InstantSource instantSource;
@@ -88,11 +67,11 @@ public final class DatabaseSessionService implements BaseSessionService {
   private final boolean autoMigrate;
   private final int statementTimeoutSeconds;
 
-  // The three fields below are resolved on first use, not at construction, and are guarded by
-  // this instance's monitor.
+  // Resolved on first use, not at construction, and guarded by initLock.
+  private final Object initLock = new Object();
   private @Nullable Dialect resolvedDialect;
   private boolean initialized;
-  private @Nullable DatabaseSessionStore store;
+  private volatile @Nullable DatabaseSessionStore store;
 
   /**
    * Configures a service with migrations disabled and lazy JDBC metadata dialect detection.
@@ -121,59 +100,14 @@ public final class DatabaseSessionService implements BaseSessionService {
   }
 
   /**
-   * Migrates only this module's schema when subscribed. Run once before starting concurrent
-   * workers. Does not run application migrations or take ownership of the data source.
+   * Migrates only this module's schema when subscribed, creating the five session tables and {@code
+   * adk_schema_history}. Safe to repeat and call concurrently across instances; refuses existing
+   * tables not created by this module. Requires optional Flyway dependencies on the classpath.
    *
-   * <p>The migration creates the five session tables and its own history table, {@code
-   * adk_schema_history}, in the schema the data source connects to. Repeating it on an up-to-date
-   * schema changes nothing. It refuses to touch tables of the same names that it did not create.
-   *
-   * <p>It needs Flyway on the classpath, together with Flyway's module for the database in use. The
-   * user of the data source needs the right to create tables.
-   *
-   * @return a cold {@code Completable} that fails with {@link SessionException} if the schema could
-   *     not be verified or migrated
+   * @return a cold {@code Completable} failing with {@link SessionException} on failure
    */
   public Completable migrate() {
     return Completable.fromAction(this::migrateNow);
-  }
-
-  /** Runs the migration now and remembers that this instance needs no automatic one. */
-  private synchronized void migrateNow() {
-    try {
-      DatabaseSchemaMigrator.migrate(dataSource, resolveDialect());
-    } catch (LinkageError missingMigrationLibrary) {
-      // The migrator is the only class of this module that touches Flyway, so an application
-      // that provisions the schema itself gets this far only if it calls migrate() after all.
-      throw new SessionException(
-          "Unable to load the database migration library; verify the consumer dependencies.");
-    }
-    initialized = true;
-  }
-
-  /**
-   * Runs the opted-in migration before the first database operation of this instance. A failed
-   * attempt is not remembered, so the next operation tries again.
-   */
-  synchronized void initialize() {
-    if (!initialized) {
-      if (autoMigrate) {
-        migrateNow();
-      }
-      initialized = true;
-    }
-  }
-
-  /**
-   * Returns the store, creating it on first use. This is where a lazily detected dialect costs its
-   * one borrowed connection.
-   */
-  private synchronized DatabaseSessionStore store() {
-    initialize();
-    if (store == null) {
-      store = new DatabaseSessionStore(dataSource, resolveDialect(), statementTimeoutSeconds);
-    }
-    return store;
   }
 
   /**
@@ -231,17 +165,19 @@ public final class DatabaseSessionService implements BaseSessionService {
       // by reference and never encoded, so they need not be something JSON can express.
       Map<String, Object> temporary = new HashMap<>();
       try {
-        if (state != null)
+        if (state != null) {
           state.forEach((name, value) -> {
             if (name.startsWith(State.TEMP_PREFIX) && value != null && value != State.REMOVED) {
               temporary.put(name, value);
             }
           });
+        }
       } catch (RuntimeException invalidState) {
         throw new SessionException("Unable to snapshot initial session state.");
       }
       now = DatabaseTime.forStorage(now);
       Session created = store().create(key, state == null ? Map.of() : state, now);
+      persistedTails.put(created, Optional.empty());
       created.state().putAll(temporary);
       return created;
     });
@@ -272,7 +208,12 @@ public final class DatabaseSessionService implements BaseSessionService {
       if (config == null) {
         throw new SessionException("Session configuration cannot be null.");
       }
-      return store().get(key, config.orElseGet(() -> GetSessionConfig.builder().build()));
+      Session session =
+          store().get(key, config.orElseGet(() -> GetSessionConfig.builder().build()));
+      if (session != null) {
+        persistedTails.put(session, Optional.ofNullable(lastEventId(session)));
+      }
+      return session;
     });
   }
 
@@ -328,33 +269,14 @@ public final class DatabaseSessionService implements BaseSessionService {
   }
 
   /**
-   * Persists atomically, then updates the supplied session. The supplied history must contain the
-   * last stored event (or both histories must be empty); reload a stale or filtered snapshot.
+   * Persists {@code event} and its state delta atomically, then updates the supplied {@code
+   * session} only after commit. Partial events are returned unchanged without writing; {@link
+   * State#TEMP_PREFIX} keys are applied in memory only.
    *
-   * <p>In one transaction the event is added to the history, its state delta is applied to the
-   * session's own state and to the shared {@code app:} and {@code user:} state, and the session's
-   * update time becomes the event's timestamp. Only after the commit is {@code session} changed:
-   * the event is added to it and the delta applied to its state. If the call fails, {@code session}
-   * is exactly as it was.
-   *
-   * <p>{@link State#TEMP_PREFIX} keys of the event's delta are applied to the supplied session but
-   * never stored, so they are gone when the session is loaded again.
-   *
-   * <p>A partial event is returned as it is and nothing is stored. An event ID can be used once per
-   * session. Do not change the event or its delta while the call is running.
-   *
-   * <p>When a failure message says the write may have been committed, load the session again before
-   * deciding whether to repeat the call. When it says nothing was written, the same call can be
-   * repeated with the same session.
-   *
-   * @param session a session of this service, as created or loaded. It is not locked: of two calls
-   *     that append to it at the same time, the one that commits second finds it stale
-   * @param event the event to append; its ID is required, at most 128 code points
-   * @return a cold {@code Single} of {@code event}
    * @throws SessionNotFoundException signaled through the returned {@code Single} if the session no
    *     longer exists
-   * @throws SessionException signaled the same way if the supplied history is not current, the
-   *     event ID is already used, an argument is invalid, or the database fails
+   * @throws SessionException signaled through the returned {@code Single} if the session tail is
+   *     stale, the event ID is duplicated, an argument is invalid, or the database fails
    */
   @CanIgnoreReturnValue
   @Override
@@ -379,7 +301,9 @@ public final class DatabaseSessionService implements BaseSessionService {
       // Copy the delta once. What is stored and what is then applied to the session must be
       // the same entries, even if the caller's map changes in the meantime.
       Map<String, Object> delta = snapshotDelta(event);
-      store().append(key, lastEventId(session), event, delta, timestamp, invocationId);
+      Optional<String> tracked = persistedTails.get(session);
+      String expectedTailId = tracked != null ? tracked.orElse(null) : lastEventId(session);
+      store().append(key, expectedTailId, event, delta, timestamp, invocationId);
       // Reached only after a confirmed commit.
       // temp: values are never stored, but as in InMemorySessionService they reach the
       // supplied session, where later steps of the same invocation read them.
@@ -392,14 +316,57 @@ public final class DatabaseSessionService implements BaseSessionService {
       });
       session.lastUpdateTime(timestamp);
       session.addEvent(event);
+      persistedTails.put(session, Optional.of(event.id()));
       return event;
     });
   }
 
+  /** Runs the migration now and remembers that this instance needs no automatic one. */
+  private void migrateNow() {
+    synchronized (initLock) {
+      try {
+        DatabaseSchemaMigrator.migrate(dataSource, resolveDialect());
+      } catch (LinkageError missingMigrationLibrary) {
+        // The migrator is the only class of this module that touches Flyway.
+        throw new SessionException(
+            "Unable to load the database migration library; verify the consumer dependencies.");
+      }
+      initialized = true;
+    }
+  }
+
+  /** Runs the opted-in migration before the first operation; failed attempts are not cached. */
+  private void initialize() {
+    synchronized (initLock) {
+      if (!initialized) {
+        if (autoMigrate) {
+          migrateNow();
+        }
+        initialized = true;
+      }
+    }
+  }
+
+  /** Returns the store, creating it on first use. */
+  private DatabaseSessionStore store() {
+    DatabaseSessionStore current = store;
+    if (current != null) {
+      return current;
+    }
+    synchronized (initLock) {
+      initialize();
+      current = store;
+      if (current == null) {
+        current = new DatabaseSessionStore(dataSource, resolveDialect(), statementTimeoutSeconds);
+        store = current;
+      }
+      return current;
+    }
+  }
+
   /**
-   * Returns the ID of the last event the caller's session holds, or {@code null} if it holds none.
-   * The store compares it with the last stored event to tell a current copy from a stale one; no
-   * extra field on {@link Session} is needed for that.
+   * Returns the ID of the last event the caller's session holds, or {@code null} if empty. Used to
+   * seed {@link #persistedTails} on load and as a fallback for detached session copies.
    */
   @SuppressWarnings("deprecation") // Use Session's list monitor without copying the whole history.
   private static @Nullable String lastEventId(Session session) {
@@ -488,6 +455,52 @@ public final class DatabaseSessionService implements BaseSessionService {
     return true;
   }
 
+  // The settings this instance was built with, readable by the module's own tests.
+
+  @VisibleForTesting
+  DataSource dataSource() {
+    return dataSource;
+  }
+
+  @VisibleForTesting
+  InstantSource instantSource() {
+    return instantSource;
+  }
+
+  @VisibleForTesting
+  UuidProvider uuidProvider() {
+    return uuidProvider;
+  }
+
+  @VisibleForTesting
+  boolean autoMigrate() {
+    return autoMigrate;
+  }
+
+  @VisibleForTesting
+  Duration statementTimeout() {
+    return Duration.ofSeconds(statementTimeoutSeconds);
+  }
+
+  /** Resolves once per instance. A failed attempt is not cached, allowing a later retry. */
+  @VisibleForTesting
+  Dialect resolveDialect() {
+    synchronized (initLock) {
+      if (resolvedDialect == null) {
+        resolvedDialect = DatabaseDialect.detect(dataSource);
+      }
+      return resolvedDialect;
+    }
+  }
+
+  /** Rejects a missing setting with the one exception type this service uses. */
+  private static <T> T requireComponent(@Nullable T value, String name) {
+    if (value == null) {
+      throw new SessionException(name + " cannot be null.");
+    }
+    return value;
+  }
+
   /**
    * Configures immutable service settings; a builder itself is not thread-safe.
    *
@@ -555,9 +568,10 @@ public final class DatabaseSessionService implements BaseSessionService {
     /**
      * Enables schema migration before the first database operation; disabled by default.
      *
-     * <p>The builder and constructor remain side-effect free even when this is enabled. Arrange for
-     * one migration owner before starting workers. This flag does not coordinate bootstrap across
-     * services or processes, particularly with SQLite or non-transactional DDL.
+     * <p>The builder and constructor remain side-effect free even when this is enabled. Concurrent
+     * instances coordinate through Flyway's lock (and retry SQLite busy conflicts); on MySQL and
+     * MariaDB, a migration interrupted mid-script leaves partial tables behind that must be dropped
+     * before retrying.
      *
      * <p>Leave it off when the schema is created by {@link DatabaseSessionService#migrate()} at
      * deployment time, or by running the module's SQL yourself.
@@ -597,43 +611,5 @@ public final class DatabaseSessionService implements BaseSessionService {
     public DatabaseSessionService build() {
       return new DatabaseSessionService(this);
     }
-  }
-
-  // The settings this instance was built with, readable by the module's own tests.
-
-  DataSource dataSource() {
-    return dataSource;
-  }
-
-  InstantSource instantSource() {
-    return instantSource;
-  }
-
-  UuidProvider uuidProvider() {
-    return uuidProvider;
-  }
-
-  boolean autoMigrate() {
-    return autoMigrate;
-  }
-
-  Duration statementTimeout() {
-    return Duration.ofSeconds(statementTimeoutSeconds);
-  }
-
-  /** Resolves once per instance. A failed attempt is not cached, allowing a later retry. */
-  synchronized Dialect resolveDialect() {
-    if (resolvedDialect == null) {
-      resolvedDialect = DatabaseDialect.detect(dataSource);
-    }
-    return resolvedDialect;
-  }
-
-  /** Rejects a missing setting with the one exception type this service uses. */
-  private static <T> T requireComponent(@Nullable T value, String name) {
-    if (value == null) {
-      throw new SessionException(name + " cannot be null.");
-    }
-    return value;
   }
 }

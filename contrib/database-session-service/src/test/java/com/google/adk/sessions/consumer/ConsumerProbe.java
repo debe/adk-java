@@ -58,16 +58,23 @@ public final class ConsumerProbe {
             "com.mysql.cj.jdbc.Driver",
             "org.mariadb.jdbc.Driver"
           }) {
-        if (driver.equals(selected)) Class.forName(driver);
-        else absent(driver);
+        if (driver.equals(selected)) {
+          Class.forName(driver);
+        } else {
+          absent(driver);
+        }
       }
-      if (!migrations) absent("org.flywaydb.core.Flyway");
-      if (!migrations || dialect != DatabaseSessionService.Dialect.POSTGRESQL)
+      if (!migrations) {
+        absent("org.flywaydb.core.Flyway");
+      }
+      if (!migrations || dialect != DatabaseSessionService.Dialect.POSTGRESQL) {
         absent("org.flywaydb.database.postgresql.PostgreSQLDatabaseType");
+      }
       if (!migrations
           || dialect == DatabaseSessionService.Dialect.SQLITE
-          || dialect == DatabaseSessionService.Dialect.POSTGRESQL)
+          || dialect == DatabaseSessionService.Dialect.POSTGRESQL) {
         absent("org.flywaydb.database.mysql.MySQLDatabaseType");
+      }
       DataSource source =
           source(
               System.getenv("ADK_TEST_JDBC_URL"),
@@ -75,13 +82,16 @@ public final class ConsumerProbe {
               System.getenv("ADK_TEST_PASSWORD"));
       DatabaseSessionService service =
           DatabaseSessionService.builder(source).dialect(dialect).build();
-      if (migrations) service.migrate().blockingAwait();
-      else {
+      if (migrations) {
+        service.migrate().blockingAwait();
+      } else {
         try {
           service.migrate().blockingAwait();
           throw new IllegalStateException();
         } catch (SessionException expected) {
-          if (expected.getCause() != null) throw new IllegalStateException();
+          if (expected.getCause() != null) {
+            throw new IllegalStateException();
+          }
         }
       }
       Session session =
@@ -100,8 +110,9 @@ public final class ConsumerProbe {
           new DatabaseSessionService(source).getSession(session.sessionKey(), null).blockingGet();
       if (restored == null
           || restored.immutableEvents().size() != 1
-          || !Boolean.TRUE.equals(restored.state().get("retained")))
+          || !Boolean.TRUE.equals(restored.state().get("retained"))) {
         throw new IllegalStateException();
+      }
       System.out.println("ADK_CONSUMER_OK dialect=" + dialect + " migrations=" + migrations);
     } catch (Exception | LinkageError failure) {
       // Never print raw URLs/passwords or nested JDBC exception messages, even on test failure.
